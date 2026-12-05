@@ -1100,6 +1100,37 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 12, 120), 2048)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 9, 95), 2048)
 
+    def test_deterministic_pointwise_has_one_config(self):
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+        for size_hints in ({"x": 2**20}, {"y": 2**10, "x": 2**10}):
+            with self.subTest(size_hints=size_hints):
+                configs = pointwise(
+                    size_hints,
+                    triton_meta=triton_meta,
+                    inductor_meta={"deterministic": True},
+                    return_configs=True,
+                )
+                # Matches the single config used when pointwise autotuning is off.
+                (expected,) = pointwise(
+                    size_hints,
+                    triton_meta=triton_meta,
+                    inductor_meta={"autotune_pointwise": False},
+                    return_configs=True,
+                )
+                self.assertEqual(
+                    [triton_config_to_hashable(c) for c in configs],
+                    [triton_config_to_hashable(expected)],
+                )
+
+                # With FP fusion disabled, pointwise configs remain autotuned.
+                fp_off_configs = pointwise(
+                    size_hints,
+                    triton_meta={**triton_meta, "enable_fp_fusion": False},
+                    inductor_meta={"deterministic": True},
+                    return_configs=True,
+                )
+                self.assertGreater(len(fp_off_configs), 1)
+
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
             pass

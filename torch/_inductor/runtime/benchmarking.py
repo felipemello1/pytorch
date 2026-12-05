@@ -159,7 +159,8 @@ def may_ban_benchmarking() -> None:
     if torch._inductor.config.deterministic_mode_enabled():
         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
-        scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
+        scenarios are allowed. Examples include autotuning triton configs of pointwise kernels when
+        FP fusion is disabled.
 
         When you see this exception, you can do one of the following two things:
         1. if the benchmarking you are doing does not introduce any non-determinism, you can just
