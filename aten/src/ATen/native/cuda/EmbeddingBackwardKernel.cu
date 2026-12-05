@@ -23,7 +23,8 @@ namespace at::native {
 namespace {
 
 /* This code computes the sum of the weights in two-steps:
-  1) Each GPU warp sums `NROWS_PER_THREAD` number of row given by `indices`
+  1) Each GPU warp sums `rows_per_partial` (at least `NROWS_PER_THREAD`)
+     number of row given by `indices`
   2) Each partial-sum from 1) are summed and scatter into `grad_weight`
 
   Notice, `NROWS_PER_THREAD` impacts the Achieved Occupancy of the
@@ -43,6 +44,22 @@ int64_t ceil_div(int64_t x, int64_t y) {
   return (x + y - 1) / y;
 }
 
+// Rows summed by one thread in step 1). A segment (all rows with one index) of
+// n rows is cut into about sqrt(n) partial sums of about sqrt(n) rows each, so
+// no thread in either step loops over more than about sqrt(n) items, however
+// often one index repeats.
+// Invariants: rows_per_partial(n) >= NROWS_PER_THREAD keeps the total number of
+// partial segments within the host's numel / NROWS_PER_THREAD + max_segments
+// grid and buffer upper bound; ceil_div(n, rows_per_partial(n)) <=
+// rows_per_partial(n) bounds the step-2 sum per segment.
+__device__ __forceinline__
+int64_t rows_per_partial(int64_t segment_size) {
+  if (segment_size <= NROWS_PER_THREAD * NROWS_PER_THREAD) {
+    return NROWS_PER_THREAD;
+  }
+  return static_cast<int64_t>(::ceil(::sqrt(static_cast<double>(segment_size))));
+}
+
 template <typename index_t>
 __global__
 void krn_partials_per_segment(index_t *ret, const index_t *segment_offsets,
@@ -53,7 +70,7 @@ void krn_partials_per_segment(index_t *ret, const index_t *segment_offsets,
     const int64_t idx_start = segment_offsets[id];
     const int64_t idx_end = (id == num_of_segments-1)?numel:segment_offsets[id+1];
     const int64_t size = idx_end - idx_start;
-    ret[id] = ceil_div(size, NROWS_PER_THREAD);
+    ret[id] = ceil_div(size, rows_per_partial(size));
   }
 }
 
@@ -64,15 +81,17 @@ void krn_partial_segment_offset(
         const index_t *partials_per_segment,
         const index_t *partials_per_segment_offset,
         const index_t *segment_offsets,
-        const int64_t *num_of_segments_ptr) {
+        const int64_t *num_of_segments_ptr, int64_t numel) {
   int64_t num_of_segments = *num_of_segments_ptr;
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if(id < num_of_segments) {
     index_t idx = partials_per_segment_offset[id];
     const index_t num_partials = partials_per_segment[id];
     const index_t segment_offset = segment_offsets[id];
+    const int64_t segment_end = (id == num_of_segments-1)?numel:segment_offsets[id+1];
+    const int64_t nrows = rows_per_partial(segment_end - segment_offset);
     for (int64_t i=0; i<num_partials; ++i) {
-      ret[idx++] = segment_offset + i * NROWS_PER_THREAD;
+      ret[idx++] = segment_offset + i * nrows;
     }
   }
 }
@@ -105,7 +124,7 @@ __global__ void compute_grad_weight_bags(
   for (int idx=idx_begin; idx < idx_end; ++idx) {
     const int origRow = indices[idx];
     const int seq_number = offset2bag[origRow];
-    const int gradOutputRow = seq_number * stride;
+    const int64_t gradOutputRow = seq_number * stride;
 
     acc_type<scalar_t, true> scale = count ? 1.0 / count[idx] : 1.0;
     if (per_sample_weights) {
@@ -180,9 +199,9 @@ __global__ void compute_grad_weight_atomic_accumulate(
 
   int64_t num_of_partial_segments = *num_of_partial_segments_ptr;
   using accscalar_t = acc_type<scalar_t, true>;
-  const int32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-  const int32_t partial_id = gid / stride_warped;
-  const int32_t startFeature = gid % stride_warped;
+  const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t partial_id = gid / stride_warped;
+  const int64_t startFeature = gid % stride_warped;
 
   if (startFeature >= stride) {
     return;
@@ -312,9 +331,9 @@ Tensor embedding_backward_cuda_kernel(
   int64_t max_segments = std::min<int64_t>(numel, num_weights);
 
   AT_DISPATCH_INDEX_TYPES(orig_indices.scalar_type(), "embedding_backward_cuda_kernel", [&] () {
-    // We split the segments up into sizes of `NROWS_PER_THREAD`
+    // We split the segments up into sizes of `rows_per_partial`
     // Compute the number partial-segments per segment (some partial-segments
-    // may not be the full `NROWS_PER_THREAD` number of rows)
+    // may not be the full `rows_per_partial` number of rows)
     auto partials_per_segment = at::empty({max_segments}, orig_indices.options());
     {
       krn_partials_per_segment<<<ceil_div(max_segments, 32), 32, 0, stream>>> (
@@ -355,7 +374,8 @@ Tensor embedding_backward_cuda_kernel(
               partials_per_segment.const_data_ptr<index_t>(),
               partials_per_segment_offset.const_data_ptr<index_t>(),
               segment_offsets.const_data_ptr<index_t>(),
-              num_of_segments_ptr);
+              num_of_segments_ptr,
+              numel);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 

@@ -34,6 +34,7 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     skipIfTorchDynamo,
     slowTest,
+    TEST_CUDA_GRAPH,
 )
 
 
@@ -882,17 +883,19 @@ class TestEmbeddingNNDeviceType(NNTestCase):
     @onlyAccelerator
     @dtypes(torch.bfloat16)
     @largeTensorTest("80GB")
-    def test_embedding_backward_large_batch_overflow(self, device, dtype):
+    @parametrize_test("num_weights", (1280, 64))
+    def test_embedding_backward_large_batch_overflow(self, device, dtype, num_weights):
         """
         Test that embedding_dense_backward handles large batches that exceed INT32_MAX thread IDs.
 
         This reproduces the bug where gid = blockIdx.x * blockDim.x + threadIdx.x overflows
         when declared as int32, causing negative indices and illegal memory access.
+        1280 rows take the two-pass kernels; 64 rows keep the scatter grid under
+        4 blocks per multiprocessor, so they take the atomic accumulate kernel.
         """
         # Parameters chosen to GUARANTEE int32 overflow
         num_indices = 8_214_880
         embedding_dim = 4096
-        num_weights = 1280
         padding_idx = -1
         scale_grad_by_freq = False
 
@@ -907,11 +910,12 @@ class TestEmbeddingNNDeviceType(NNTestCase):
                 f"Test bug: num_indices={num_indices:,} too small! Need >{required_indices:,}"
             )
 
-        # Generate indices that create many partial segments
-        # Strategy: ~950 unique indices, each appearing many times
-        num_unique = 954
+        # embedding_backward_cuda_kernel sizes its grid for num_indices / 10 + num_weights
+        # partial sums regardless of the index distribution: > 2^31 threads here.
+        # ~950 unique indices (47 for 64 rows), each appearing many times.
+        num_unique = num_weights * 954 // 1280
         unique_indices = torch.randint(
-            2, 1276, (num_unique,), dtype=torch.int64, device=device
+            2, num_weights - 4, (num_unique,), dtype=torch.int64, device=device
         )
         counts = torch.randint(
             5000, 12000, (num_unique,), dtype=torch.int64, device=device
@@ -922,6 +926,8 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         counts[-1] = num_indices - counts[:-1].sum()
 
         indices = torch.repeat_interleave(unique_indices, counts)
+        # Shuffle so sorted positions differ from original positions.
+        indices = indices[torch.randperm(num_indices, device=device)]
         if indices.numel() != num_indices:
             raise AssertionError(
                 f"Expected indices.numel() == {num_indices}, got {indices.numel()}"
@@ -937,10 +943,10 @@ class TestEmbeddingNNDeviceType(NNTestCase):
                 f"Test bug: threads={total_threads:,} <= INT32_MAX, won't trigger overflow!"
             )
 
-        # Create gradient output
-        grad_output = torch.randn(
-            num_indices, embedding_dim, dtype=dtype, device=device
-        )
+        # Non-power-of-two row values (% 7 + 1) detect both 2^32 index wraps and
+        # sorted-vs-original row mixups; repeat avoids a second 67 GB temporary.
+        row_values = (torch.arange(num_indices, device=device) % 7 + 1).to(dtype)
+        grad_output = row_values.unsqueeze(1).repeat(1, embedding_dim)
 
         # This should complete without error (after fix)
         # Before fix: RuntimeError with "illegal memory access"
@@ -957,6 +963,210 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             raise AssertionError(
                 f"Expected grad_weight.dtype == torch.bfloat16, got {grad_weight.dtype}"
             )
+
+        expected = (
+            torch.zeros(num_weights, device=device, dtype=torch.float32)
+            .index_add_(0, indices, row_values.float())
+            .to(dtype)
+        )
+        self.assertEqual(
+            grad_weight, expected.unsqueeze(1).expand_as(grad_weight), atol=0, rtol=0
+        )
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16)
+    @largeTensorTest("6GB")
+    def test_embedding_bag_backward_large_grad_offset(self, device, dtype):
+        # Bag 2^20 starts at element 2^31 of grad_output, exceeding INT32_MAX:
+        # compute_grad_weight_bags must compute gradOutputRow in 64 bits.
+        num_bags, embedding_dim, num_weights = (1 << 20) + 1, 2048, 8
+        grad = torch.zeros(num_bags, embedding_dim, device=device, dtype=dtype)
+        last_bag = (torch.arange(embedding_dim, device=device) % 5 + 1).to(dtype)
+        grad[-1] = last_bag
+        indices = torch.tensor([5], device=device)
+        offset2bag = torch.tensor([num_bags - 1], device=device)
+        bag_size = torch.ones(num_bags, dtype=torch.long, device=device)
+        maximum_indices = torch.empty(0, dtype=torch.long, device=device)
+        expected = torch.zeros(num_weights, embedding_dim, device=device, dtype=dtype)
+        expected[5] = last_bag
+
+        for deterministic in (False, True):
+            with DeterministicGuard(deterministic):
+                grad_weight = torch.ops.aten._embedding_bag_dense_backward(
+                    grad,
+                    indices,
+                    offset2bag,
+                    bag_size,
+                    maximum_indices,
+                    num_weights,
+                    False,
+                    0,
+                    None,
+                    -1,
+                )
+            self.assertEqual(
+                grad_weight,
+                expected,
+                atol=0,
+                rtol=0,
+                msg=f"deterministic={deterministic}",
+            )
+
+    def _embedding_backward_case(self, device, dtype, pattern, num_weights=5000):
+        # Segments (all inputs with one index) of up to 100 inputs are summed in
+        # partial sums of 10 inputs, longer ones in partial sums of
+        # ceil(sqrt(segment)) inputs: the lengths below sit on both sides.
+        num_indices, embedding_dim = 200000, 40
+        if pattern == "single_row":
+            indices = torch.full((num_indices,), 3, device=device)
+        elif pattern == "hot_row":
+            indices = torch.randint(0, num_weights, (num_indices,), device=device)
+            indices[: num_indices // 2] = num_weights // 2
+        else:
+            self.assertEqual(pattern, "segment_length_edges")
+            lengths = [1, 9, 10, 11, 99, 100, 101, 120, 121, 122, 10001] * 6
+            rows = torch.randperm(num_weights, device=device)
+            indices = rows[: len(lengths)].repeat_interleave(
+                torch.tensor(lengths, device=device)
+            )
+            # The other rows share the remaining inputs.
+            other_rows = torch.randint(
+                len(lengths),
+                num_weights,
+                (num_indices - indices.numel(),),
+                device=device,
+            )
+            indices = torch.cat([indices, rows[other_rows]])
+        indices = indices[torch.randperm(num_indices, device=device)]
+
+        # About 32 small integers per output element keep every partial sum exact in bf16.
+        counts = torch.bincount(indices, minlength=num_weights)
+        keep = (32.0 / counts[indices]).clamp(max=1)
+        mask = torch.rand((num_indices, embedding_dim), device=device) < keep[:, None]
+        grad = (
+            torch.randint(-3, 4, mask.shape, device=device, dtype=torch.int8) * mask
+        ).to(dtype)
+        return grad, indices
+
+    def _check_embedding_dense_backward(self, grad, indices, num_weights, padding_idx):
+        expected = torch.zeros(num_weights, grad.shape[1], dtype=torch.float64)
+        expected.index_add_(0, indices.cpu(), grad.cpu().double())
+        if padding_idx >= 0:
+            expected[padding_idx] = 0
+        # In default mode, few rows take the atomic accumulate kernel.
+        for deterministic in (False, True):
+            with DeterministicGuard(deterministic):
+                grad_weight = torch.ops.aten.embedding_dense_backward(
+                    grad, indices, num_weights, padding_idx, False
+                )
+            self.assertEqual(
+                grad_weight.cpu(),
+                expected.to(grad.dtype),
+                atol=0,
+                rtol=0,
+                msg=f"deterministic={deterministic}",
+            )
+
+    @dtypes(torch.half, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize_test("pattern", ("single_row", "hot_row", "segment_length_edges"))
+    @parametrize_test("num_weights", (100, 5000))
+    def test_embedding_dense_backward_long_segments(
+        self, device, dtype, pattern, num_weights
+    ):
+        grad, indices = self._embedding_backward_case(
+            device, dtype, pattern, num_weights
+        )
+        self._check_embedding_dense_backward(grad, indices, num_weights, padding_idx=-1)
+        if dtype == torch.bfloat16 and pattern == "hot_row":
+            self._check_embedding_dense_backward(
+                grad, indices.int(), num_weights, padding_idx=-1
+            )
+
+    @parametrize_test("padding_position", ("first", "middle", "last"))
+    @parametrize_test("num_weights", (100, 5000))
+    def test_embedding_dense_backward_long_padding_segment(
+        self, device, padding_position, num_weights
+    ):
+        # Half of the inputs hit the padding row. Its neighbors must keep their sums.
+        padding_idx = {
+            "first": 0,
+            "middle": num_weights // 2,
+            "last": num_weights - 1,
+        }[padding_position]
+        grad, indices = self._embedding_backward_case(
+            device, torch.bfloat16, "hot_row", num_weights
+        )
+        hot_row = num_weights // 2
+        is_hot = indices == hot_row
+        indices[(indices == padding_idx) & ~is_hot] = (padding_idx + 1) % num_weights
+        indices[is_hot] = padding_idx
+        indices[::7] = (padding_idx + 1) % num_weights
+        self.assertGreater((indices == padding_idx).sum().item(), indices.numel() // 3)
+        # Keep float32 grads so neighbor sums remain exact under atol=0.
+        grad = grad.float()
+        self._check_embedding_dense_backward(grad, indices, num_weights, padding_idx)
+
+    def test_embedding_dense_backward_scale_grad_by_freq_long_segments(self, device):
+        # 4096 inputs per row: every scaled input and partial sum is exact in float.
+        num_weights, repeats, embedding_dim = 48, 4096, 40
+        indices = torch.arange(num_weights, device=device).repeat(repeats)
+        indices = indices[torch.randperm(indices.numel(), device=device)]
+        grad = torch.randint(
+            -3, 4, (indices.numel(), embedding_dim), device=device, dtype=torch.int8
+        ).float()
+        expected = torch.zeros(num_weights, embedding_dim, dtype=torch.float64)
+        expected.index_add_(0, indices.cpu(), grad.cpu().double())
+        expected /= repeats
+
+        for deterministic in (False, True):
+            with DeterministicGuard(deterministic):
+                grad_weight = torch.ops.aten.embedding_dense_backward(
+                    grad, indices, num_weights, -1, True
+                )
+            self.assertEqual(
+                grad_weight.cpu(),
+                expected.float(),
+                atol=0,
+                rtol=0,
+                msg=f"deterministic={deterministic}",
+            )
+
+    @onlyAccelerator
+    @parametrize_test("mode", ("sum", "mean"))
+    @parametrize_test("padding_idx", (None, 7))
+    def test_embedding_bag_backward_long_segments(self, device, mode, padding_idx):
+        # Bags of 16 inputs, 8 of them hit row 7. Small integers and power-of-two
+        # scales keep every sum exact in float, in any order.
+        num_weights, embedding_dim, bag_size, num_bags = 300, 40, 16, 12500
+        indices = torch.randint(8, num_weights, (num_bags, bag_size), device=device)
+        indices[:, ::2] = 7
+        per_sample_weights = None
+        if mode == "sum":
+            per_sample_weights = (
+                torch.randint(0, 3, indices.shape, device=device, dtype=torch.int8) / 2
+            )
+        grad = torch.randint(
+            -3, 4, (num_bags, embedding_dim), device=device, dtype=torch.int8
+        ).float()
+
+        def weight_grad(target_device):
+            weight = torch.zeros(
+                num_weights, embedding_dim, device=target_device, requires_grad=True
+            )
+            F.embedding_bag(
+                indices.to(target_device),
+                weight,
+                mode=mode,
+                per_sample_weights=(
+                    None
+                    if per_sample_weights is None
+                    else per_sample_weights.to(target_device)
+                ),
+                padding_idx=padding_idx,
+            ).backward(grad.to(target_device))
+            return weight.grad
+
+        self.assertEqual(weight_grad(device).cpu(), weight_grad("cpu"), atol=0, rtol=0)
 
     # https://github.com/pytorch/pytorch/issues/188467
     @onlyAccelerator
@@ -2169,6 +2379,33 @@ torch.cuda.synchronize()
                 "weight has to be a 2D Tensor",
                 lambda: f(weight, indices, offsets),
             )
+
+    @skipCUDAIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_embedding_dense_backward_cuda_graph(self, device):
+        # The graph is recorded with spread indices and replayed with one hot row:
+        # the recorded launches may not depend on the index values.
+        num_weights, num_indices, embedding_dim = 5000, 200000, 40
+        indices = torch.randint(0, num_weights, (num_indices,), device=device)
+        grad = torch.randint(
+            -3, 4, (num_indices, embedding_dim), device=device, dtype=torch.int8
+        ).float()
+        grad_weight = torch.empty(num_weights, embedding_dim, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with DeterministicGuard(True), torch.cuda.graph(graph):
+            grad_weight.copy_(
+                torch.ops.aten.embedding_dense_backward(
+                    grad, indices, num_weights, -1, False
+                )
+            )
+
+        indices.random_(0, num_weights)
+        indices[: indices.numel() // 2] = 11
+        graph.replay()
+        expected = torch.zeros(num_weights, embedding_dim, dtype=torch.float64)
+        expected.index_add_(0, indices.cpu(), grad.cpu().double())
+        self.assertEqual(grad_weight.cpu(), expected.float(), atol=0, rtol=0)
 
 
 instantiate_device_type_tests(TestEmbeddingNNDeviceType, globals(), allow_xpu=True)
