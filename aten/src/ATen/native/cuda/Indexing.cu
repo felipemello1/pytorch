@@ -467,6 +467,59 @@ __global__ void indexing_backward_init_range_and_counters_kernel(
   }
 }
 
+// Locate the first piece boundary crossed by weight_index's run (sorted_indices is monotone).
+__device__ __forceinline__ uint32_t indexing_backward_find_first_boundary(
+    const int64_t* __restrict__ sorted_indices,
+    int64_t weight_index,
+    uint32_t piece,
+    uint32_t piece_size,
+    bool starts_run) {
+  if (starts_run) {
+    return piece;
+  }
+  if (piece == 1u || sorted_indices[(piece - 1u) * piece_size - 1u] != weight_index) {
+    return piece - 1u;
+  }
+  uint32_t lo = 0u;
+  uint32_t hi = piece - 1u;
+  while (lo < hi) {
+    const uint32_t mid = (lo + hi) >> 1;
+    if (sorted_indices[(mid + 1u) * piece_size - 1u] == weight_index) {
+      hi = mid;
+    } else {
+      lo = mid + 1u;
+    }
+  }
+  return lo;
+}
+
+// Locate the last piece boundary crossed by weight_index's run.
+__device__ __forceinline__ uint32_t indexing_backward_find_last_boundary(
+    const int64_t* __restrict__ sorted_indices,
+    int64_t weight_index,
+    uint32_t piece,
+    uint32_t piece_size,
+    uint32_t num_boundaries,
+    bool ends_run) {
+  if (ends_run) {
+    return piece - 1u;
+  }
+  if (piece + 1u == num_boundaries || sorted_indices[(piece + 2u) * piece_size] != weight_index) {
+    return piece;
+  }
+  uint32_t lo = piece;
+  uint32_t hi = num_boundaries - 1u;
+  while (lo < hi) {
+    const uint32_t mid = (lo + hi + 1u) >> 1;
+    if (sorted_indices[(mid + 1u) * piece_size] == weight_index) {
+      lo = mid;
+    } else {
+      hi = mid - 1u;
+    }
+  }
+  return lo;
+}
+
 // Publishes a cut piece's partial sum and combines the run once all of its
 // pieces have arrived. Runs are cut at every multiple of 2^piece_bits inputs:
 //
@@ -474,13 +527,13 @@ __global__ void indexing_backward_init_range_and_counters_kernel(
 //   piece            A A A A | B B C C | D D D E
 //
 // Whole runs (E) are written straight to grad_weight by the caller. Cut pieces
-// store to partial_sums of shape [2, number of '|', stride] before calling this
-// helper:
+// store to this leading slice's [2, number of '|', stride] partial_sums before
+// calling this helper (callers pass pointers already offset to the slice):
 //   partial_sums[0][b]: the piece that continues a run after boundary b       (B, D)
 //   partial_sums[1][b]: the piece that starts its run and ends at boundary b  (A, C)
 //
 // Ordering mirrors Reduce.cuh: every lane flushes its stores with __threadfence
-// before __syncwarp, lane 0 increments the per-(feature tile, first boundary)
+// before __syncwarp, lane 0 increments the per-(slice, feature tile, first boundary)
 // counter with atomicAdd, and only the last-arriving warp reads partial_sums in
 // ascending boundary order and writes grad_weight once. No warp ever spins.
 // Callers must invoke this helper warp-uniformly (all 32 active lanes) because
@@ -489,7 +542,11 @@ __global__ void indexing_backward_init_range_and_counters_kernel(
 // (packed into one uint32_t to keep fewer registers live across this __noinline__ call).
 // partial_sums is a plain pointer (not __restrict__) so reads after the
 // __threadfence handshake stay coherent (matching Reduce.cuh).
-template <typename scalar_t, int SZ>
+// When LANE_PTRS is true, grad_weight and partial_sums are already offset to
+// this lane's first feature, counters points to this (slice, feature tile)'s
+// counters, and tile_or_num_features holds num_features for the lane; when
+// false, tile_or_num_features is the feature-tile index.
+template <typename scalar_t, int SZ, bool LANE_PTRS = false>
 __device__ __noinline__ void indexing_backward_finish_cut_piece(
     const int64_t* __restrict__ sorted_indices,
     scalar_t* __restrict__ grad_weight,
@@ -500,14 +557,15 @@ __device__ __noinline__ void indexing_backward_finish_cut_piece(
     uint32_t numel,
     int64_t stride,
     uint32_t packed_meta,
-    int64_t feat_tile) {
+    int64_t tile_or_num_features) {
   using opmath_t = at::opmath_type<scalar_t>;
   const int piece_bits = static_cast<int>(packed_meta & 0xffu);
   const bool starts_run = (packed_meta & 0x100u) != 0u;
   const bool ends_run = (packed_meta & 0x200u) != 0u;
   const uint32_t num_boundaries = (numel - 1u) >> piece_bits;
   const uint32_t piece = idx >> piece_bits;
-  const int64_t start_feature = feat_tile * (C10_WARP_SIZE * SZ) + threadIdx.x;
+  const int64_t start_feature =
+      LANE_PTRS ? 0 : (tile_or_num_features * (C10_WARP_SIZE * SZ) + threadIdx.x);
 
   __threadfence();
   __syncwarp();
@@ -517,46 +575,14 @@ __device__ __noinline__ void indexing_backward_finish_cut_piece(
   int arrived = 0;
   if (threadIdx.x == 0) {
     const uint32_t piece_size = 1u << piece_bits;
-    // Bisect for the first boundary crossed by this run (sorted_indices is monotone).
-    if (starts_run) {
-      first_boundary = piece;
-    } else if (piece == 1u || sorted_indices[(piece - 1u) * piece_size - 1u] != weight_index) {
-      first_boundary = piece - 1u;
-    } else {
-      uint32_t lo = 0u;
-      uint32_t hi = piece - 1u;
-      while (lo < hi) {
-        const uint32_t mid = (lo + hi) >> 1;
-        if (sorted_indices[(mid + 1u) * piece_size - 1u] == weight_index) {
-          hi = mid;
-        } else {
-          lo = mid + 1u;
-        }
-      }
-      first_boundary = lo;
-    }
-
-    // Bisect for the last boundary crossed by this run.
-    if (ends_run) {
-      last_boundary = piece - 1u;
-    } else if (piece + 1u == num_boundaries || sorted_indices[(piece + 2u) * piece_size] != weight_index) {
-      last_boundary = piece;
-    } else {
-      uint32_t lo = piece;
-      uint32_t hi = num_boundaries - 1u;
-      while (lo < hi) {
-        const uint32_t mid = (lo + hi + 1u) >> 1;
-        if (sorted_indices[(mid + 1u) * piece_size] == weight_index) {
-          lo = mid;
-        } else {
-          hi = mid - 1u;
-        }
-      }
-      last_boundary = lo;
-    }
+    first_boundary = indexing_backward_find_first_boundary(
+        sorted_indices, weight_index, piece, piece_size, starts_run);
+    last_boundary = indexing_backward_find_last_boundary(
+        sorted_indices, weight_index, piece, piece_size, num_boundaries, ends_run);
 
     const int total_pieces = static_cast<int>(last_boundary - first_boundary) + 2;
-    const int64_t counter_idx = feat_tile * num_boundaries + first_boundary;
+    const int64_t counter_idx =
+        LANE_PTRS ? first_boundary : (tile_or_num_features * num_boundaries + first_boundary);
     if (atomicAdd(&counters[counter_idx], 1) + 1 == total_pieces) {
       arrived = 1;
     }
@@ -576,14 +602,16 @@ __device__ __noinline__ void indexing_backward_finish_cut_piece(
   #pragma unroll
   for (int ii = 0; ii < SZ; ii++) {
     const int64_t feature_dim = start_feature + ii * C10_WARP_SIZE;
-    total[ii] = feature_dim < stride ? partial_sums[start_row + feature_dim] : opmath_t(0);
+    total[ii] = (LANE_PTRS ? (ii < tile_or_num_features) : (feature_dim < stride))
+        ? partial_sums[start_row + feature_dim]
+        : opmath_t(0);
   }
   for (uint32_t b = first_boundary; b <= last_boundary; b++) {
     const int64_t cont_row = static_cast<int64_t>(b) * stride;
     #pragma unroll
     for (int ii = 0; ii < SZ; ii++) {
       const int64_t feature_dim = start_feature + ii * C10_WARP_SIZE;
-      if (feature_dim < stride) {
+      if (LANE_PTRS ? (ii < tile_or_num_features) : (feature_dim < stride)) {
         total[ii] += partial_sums[cont_row + feature_dim];
       }
     }
@@ -591,17 +619,99 @@ __device__ __noinline__ void indexing_backward_finish_cut_piece(
   #pragma unroll
   for (int ii = 0; ii < SZ; ii++) {
     const int64_t feature_dim = start_feature + ii * C10_WARP_SIZE;
-    if (feature_dim < stride) {
+    if (LANE_PTRS ? (ii < tile_or_num_features) : (feature_dim < stride)) {
       grad_weight[weight_row + feature_dim] = static_cast<scalar_t>(total[ii]);
     }
   }
 }
 
+// Narrow-row piece-sum kernel for rows with sliceSize <= C10_WARP_SIZE.
+// One thread handles one (input, element): block = (sliceSize, 128 / sliceSize),
+// blockIdx.z is the leading slice. The kernel uses no warp intrinsics, so a warp
+// may mix inputs when sliceSize does not divide 32.
+// partial_sums has layout [nElemBefore, 2, num_boundaries, sliceSize] and
+// counters has layout [nElemBefore, num_boundaries, sliceSize] so adjacent
+// threads in a row coalesce. Uses the same store / __threadfence / atomicAdd /
+// __threadfence handshake as indexing_backward_finish_cut_piece; partial_sums
+// stays a plain pointer because the last-arriving thread reads partials written
+// by other blocks.
+template <typename scalar_t>
+C10_LAUNCH_BOUNDS_1(128)
+__global__ void indexing_backward_kernel_sum_pieces_narrow(
+  const int64_t* __restrict__ sorted_indices, const int64_t* __restrict__ indices,
+  const scalar_t* __restrict__ grad_output, scalar_t* __restrict__ grad_weight,
+  at::opmath_type<scalar_t>* partial_sums, int* __restrict__ counters,
+  uint32_t numel, int64_t stride, int64_t stride_before, int piece_bits) {
+  using opmath_t = at::opmath_type<scalar_t>;
+
+  const uint32_t idx = blockIdx.x * blockDim.y + threadIdx.y;
+  if (idx >= numel) {
+    return;
+  }
+  const int64_t weight_index = sorted_indices[idx];
+  const bool starts_run = idx == 0u || weight_index != sorted_indices[idx - 1u];
+  if (!starts_run && (idx & ((1u << piece_bits) - 1u)) != 0u) {
+    return;
+  }
+
+  const int64_t slice = static_cast<int64_t>(blockIdx.z);
+  const scalar_t* column_grad_output = grad_output + slice * numel * stride + threadIdx.x;
+  scalar_t* weight = grad_weight + slice * stride_before + weight_index * stride + threadIdx.x;
+  const uint32_t piece_limit = min(numel, ((idx >> piece_bits) + 1u) << piece_bits);
+  opmath_t sum = starts_run ? static_cast<opmath_t>(*weight) : opmath_t(0);
+  uint32_t i = idx;
+  // sorted_indices is ascending, so sorted_indices[i + 3u] == weight_index
+  // guarantees inputs i..i+3 all belong to this run.
+  while (i + 4u <= piece_limit && sorted_indices[i + 3u] == weight_index) {
+    const opmath_t v0 = static_cast<opmath_t>(column_grad_output[indices[i] * stride]);
+    const opmath_t v1 = static_cast<opmath_t>(column_grad_output[indices[i + 1u] * stride]);
+    const opmath_t v2 = static_cast<opmath_t>(column_grad_output[indices[i + 2u] * stride]);
+    const opmath_t v3 = static_cast<opmath_t>(column_grad_output[indices[i + 3u] * stride]);
+    sum = (((sum + v0) + v1) + v2) + v3;
+    i += 4u;
+  }
+  while (i < piece_limit && sorted_indices[i] == weight_index) {
+    sum += static_cast<opmath_t>(column_grad_output[indices[i] * stride]);
+    i++;
+  }
+
+  const bool ends_run = i == numel || sorted_indices[i] != weight_index;
+  if (starts_run && ends_run) {
+    *weight = static_cast<scalar_t>(sum);
+    return;
+  }
+
+  const uint32_t num_boundaries = (numel - 1u) >> piece_bits;
+  const uint32_t piece = idx >> piece_bits;
+  const uint32_t piece_size = 1u << piece_bits;
+  opmath_t* slice_partial_sums =
+      partial_sums + slice * 2 * static_cast<int64_t>(num_boundaries) * stride + threadIdx.x;
+  slice_partial_sums[(static_cast<int64_t>(starts_run ? num_boundaries + piece : piece - 1u)) * stride] = sum;
+  __threadfence();
+
+  const uint32_t first_boundary = indexing_backward_find_first_boundary(
+      sorted_indices, weight_index, piece, piece_size, starts_run);
+  const uint32_t last_boundary = indexing_backward_find_last_boundary(
+      sorted_indices, weight_index, piece, piece_size, num_boundaries, ends_run);
+  const int total_pieces = static_cast<int>(last_boundary - first_boundary) + 2;
+  if (atomicAdd(&counters[(slice * static_cast<int64_t>(num_boundaries) + first_boundary) * stride + threadIdx.x], 1) + 1 != total_pieces) {
+    return;
+  }
+  __threadfence();
+  opmath_t total = slice_partial_sums[(static_cast<int64_t>(num_boundaries) + first_boundary) * stride];
+  for (uint32_t b = first_boundary; b <= last_boundary; b++) {
+    total += slice_partial_sums[static_cast<int64_t>(b) * stride];
+  }
+  *weight = static_cast<scalar_t>(total);
+}
+
 // One warp per input (indexing_backward_kernel's layout), handling one 128-element
 // feature tile per block (feat_tile = tile_offset + blockIdx.y; the host loops
 // tile_offset when sliceSize exceeds maxGridSize[1] * 128). Keeping one tile
-// per launch lets indexing_backward_finish_cut_piece tail-call with zero stack
-// spills at 32 registers.
+// per launch lets indexing_backward_finish_cut_piece tail-call at 32 registers
+// (0 B spills on sm_90/sm_100; 8 B stack / 4 B spill stores for LEADING_SLICES
+// on sm_80). When LEADING_SLICES is true, blockIdx.z selects the leading slice
+// within the current host batch.
 // Launch bounds: 16 blocks of 4 warps fill a 2048-thread multiprocessor for
 // 2/4-byte types; float64 asks for 10 blocks so its accumulators avoid spills.
 // __restrict__ on all 6 pointers is sound: _index_put_impl_ rejects dense
@@ -609,13 +719,14 @@ __device__ __noinline__ void indexing_backward_finish_cut_piece(
 // before dispatch, and the scratch buffers are freshly allocated.
 // radix_sort_pairs enforces numel <= INT_MAX, so uint32_t positions cannot
 // overflow.
-template <typename scalar_t, int SZ>
+template <typename scalar_t, int SZ, bool LEADING_SLICES>
 C10_LAUNCH_BOUNDS_2(128, sizeof(at::opmath_type<scalar_t>) == 8 ? 10 : 16)
 __global__ void indexing_backward_kernel_sum_pieces_one_input(
   const int64_t* __restrict__ sorted_indices, const int64_t* __restrict__ indices,
   const scalar_t* __restrict__ grad_output, scalar_t* __restrict__ grad_weight,
   at::opmath_type<scalar_t>* __restrict__ partial_sums, int* __restrict__ counters,
-  uint32_t numel, int64_t stride, int piece_bits, int64_t tile_offset) {
+  uint32_t numel, int64_t stride, int piece_bits, int64_t tile_offset,
+  int64_t stride_before) {
   using opmath_t = at::opmath_type<scalar_t>;
 
   const uint32_t idx = blockIdx.x * blockDim.y + threadIdx.y;
@@ -631,6 +742,9 @@ __global__ void indexing_backward_kernel_sum_pieces_one_input(
   const int64_t feat_tile = tile_offset + static_cast<int64_t>(blockIdx.y);
   const int64_t start_feature = feat_tile * (C10_WARP_SIZE * SZ) + threadIdx.x;
   const int64_t weight_row = weight_index * stride;
+  const int64_t slice = LEADING_SLICES ? static_cast<int64_t>(blockIdx.z) : 0;
+  grad_output += slice * numel * stride;
+  grad_weight += slice * stride_before;
 
   if (starts_run && (idx + 1u == numel || sorted_indices[idx + 1u] != weight_index)) {
     const int64_t grad_row = indices[idx] * stride;
@@ -692,6 +806,8 @@ __global__ void indexing_backward_kernel_sum_pieces_one_input(
   } else {
     const uint32_t num_boundaries = (numel - 1u) >> piece_bits;
     const uint32_t boundary = (idx >> piece_bits) - (starts_run ? 0u : 1u);
+    partial_sums += slice * 2 * static_cast<int64_t>(num_boundaries) * stride;
+    const int64_t num_feat_tiles = (stride + C10_WARP_SIZE * SZ - 1) / (C10_WARP_SIZE * SZ);
     const int64_t partial_row =
         (static_cast<int64_t>(starts_run ? num_boundaries : 0u) + boundary) * stride;
     #pragma unroll
@@ -703,8 +819,9 @@ __global__ void indexing_backward_kernel_sum_pieces_one_input(
     }
     const uint32_t packed_meta =
         static_cast<uint32_t>(piece_bits) | (starts_run ? 0x100u : 0u) | (ends_run ? 0x200u : 0u);
-    indexing_backward_finish_cut_piece<scalar_t, SZ>(
-        sorted_indices, grad_weight, partial_sums, counters,
+    indexing_backward_finish_cut_piece<scalar_t, SZ, /*LANE_PTRS=*/false>(
+        sorted_indices, grad_weight, partial_sums,
+        counters + slice * num_feat_tiles * num_boundaries,
         weight_index, idx, numel, stride, packed_meta, feat_tile);
   }
 }
@@ -715,15 +832,17 @@ __global__ void indexing_backward_kernel_sum_pieces_one_input(
 // Because positions_per_warp <= 8, the lane that owns a piece is at most 7 and
 // piece_ends >> (lane + 1) shifts by at most 8.
 // Launch bounds: 12 blocks of 4 warps on 2048-thread multiprocessors give
-// 2/4-byte types 40 registers (0 B stack/spills on sm_90 and sm_100 while
-// keeping 75% occupancy); float64 asks for 8 blocks so its accumulators avoid spills.
-template <typename scalar_t, int SZ>
+// 2/4-byte types 40 registers (0 B stack/spills on sm_90 for both single-slice
+// and LEADING_SLICES, and 0 B on sm_100 single-slice while keeping 75% occupancy);
+// float64 asks for 8 blocks so its accumulators avoid spills.
+template <typename scalar_t, int SZ, bool LEADING_SLICES>
 C10_LAUNCH_BOUNDS_2(128, sizeof(at::opmath_type<scalar_t>) == 8 ? 8 : 12)
 __global__ void indexing_backward_kernel_sum_pieces(
   const int64_t* __restrict__ sorted_indices, const int64_t* __restrict__ indices,
   const scalar_t* __restrict__ grad_output, scalar_t* __restrict__ grad_weight,
   at::opmath_type<scalar_t>* __restrict__ partial_sums, int* __restrict__ counters,
-  uint32_t numel, int64_t stride, int piece_bits, int positions_per_warp) {
+  uint32_t numel, int64_t stride, int piece_bits, int positions_per_warp,
+  int64_t stride_before) {
   using opmath_t = at::opmath_type<scalar_t>;
 
   const uint32_t first_position =
@@ -756,8 +875,10 @@ __global__ void indexing_backward_kernel_sum_pieces(
       : static_cast<int>(min(
             static_cast<int64_t>(SZ),
             (stride - first_feature + C10_WARP_SIZE - 1) / C10_WARP_SIZE));
-  const scalar_t* lane_grad_output = grad_output + first_feature;
-  scalar_t* lane_grad_weight = grad_weight + first_feature;
+  const scalar_t* lane_grad_output =
+      grad_output + (LEADING_SLICES ? static_cast<int64_t>(blockIdx.z) * numel * stride : 0) + first_feature;
+  scalar_t* lane_grad_weight =
+      grad_weight + (LEADING_SLICES ? static_cast<int64_t>(blockIdx.z) * stride_before : 0) + first_feature;
 
   for (; piece_starts != 0; piece_starts &= piece_starts - 1) {
     const int lane = __ffs(piece_starts) - 1;
@@ -831,20 +952,40 @@ __global__ void indexing_backward_kernel_sum_pieces(
     } else {
       const uint32_t num_boundaries = (numel - 1u) >> piece_bits;
       const uint32_t boundary = (idx >> piece_bits) - (starts_run ? 0u : 1u);
-      const int64_t partial_row =
-          (static_cast<int64_t>(starts_run ? num_boundaries : 0u) + boundary) * stride + first_feature;
-      #pragma unroll
-      for (int ii = 0; ii < SZ; ii++) {
-        if (ii < num_features) {
-          partial_sums[partial_row + ii * C10_WARP_SIZE] = sum[ii];
+      if constexpr (LEADING_SLICES) {
+        const uint32_t packed_meta =
+            static_cast<uint32_t>(piece_bits) | (starts_run ? 0x100u : 0u) | (ends_run ? 0x200u : 0u);
+        opmath_t* lane_partial_sums =
+            partial_sums + static_cast<int64_t>(blockIdx.z) * 2 * num_boundaries * stride + first_feature;
+        const int64_t partial_row =
+            (static_cast<int64_t>(starts_run ? num_boundaries : 0u) + boundary) * stride;
+        #pragma unroll
+        for (int ii = 0; ii < SZ; ii++) {
+          if (ii < num_features) {
+            lane_partial_sums[partial_row + ii * C10_WARP_SIZE] = sum[ii];
+          }
         }
+        // gridDim.y equals num_feat_tiles because the window kernel always runs single-pass.
+        indexing_backward_finish_cut_piece<scalar_t, SZ, /*LANE_PTRS=*/true>(
+            sorted_indices, lane_grad_weight, lane_partial_sums,
+            counters + (static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y) * num_boundaries,
+            weight_index, idx, numel, stride, packed_meta, /*num_features=*/num_features);
+      } else {
+        const int64_t partial_row =
+            (static_cast<int64_t>(starts_run ? num_boundaries : 0u) + boundary) * stride + first_feature;
+        #pragma unroll
+        for (int ii = 0; ii < SZ; ii++) {
+          if (ii < num_features) {
+            partial_sums[partial_row + ii * C10_WARP_SIZE] = sum[ii];
+          }
+        }
+        const uint32_t packed_meta =
+            static_cast<uint32_t>(piece_bits) | (starts_run ? 0x100u : 0u) | (ends_run ? 0x200u : 0u);
+        indexing_backward_finish_cut_piece<scalar_t, SZ, /*LANE_PTRS=*/false>(
+            sorted_indices, grad_weight, partial_sums, counters,
+            weight_index, idx, numel, stride, packed_meta,
+            static_cast<int64_t>(blockIdx.y));
       }
-      const uint32_t packed_meta =
-          static_cast<uint32_t>(piece_bits) | (starts_run ? 0x100u : 0u) | (ends_run ? 0x200u : 0u);
-      indexing_backward_finish_cut_piece<scalar_t, SZ>(
-          sorted_indices, grad_weight, partial_sums, counters,
-          weight_index, idx, numel, stride, packed_meta,
-          static_cast<int64_t>(blockIdx.y));
     }
   }
 }
@@ -1613,7 +1754,7 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
   int64_t num_indices = linearIndex.numel();
   expandedValue = expandedValue.expand(vals_shape).contiguous();
 
-  if (num_indices > 0 && sliceSize > 0) {
+  if (num_indices > 0 && sliceSize > 0 && nElemBefore > 0) {
       const bool permuted = !src.is_contiguous();
       auto src_ = permuted ? src.contiguous() : src;
       linearIndex = linearIndex.reshape(-1);
@@ -1636,12 +1777,28 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
       // Sort the inputs into sorted with the corresponding indices
       Tensor range;
 #ifndef USE_ROCM
-      // TODO(#41162): rows with sliceSize <= warp_size and trailing-dim indexing
-      // (nElemBefore > 1) still serialize duplicates per row and will be
-      // parallelized in a follow-up.
       const auto dtype = expandedValue.scalar_type();
-      const bool use_piece_sum = accumulate && nElemBefore == 1 && sliceSize > warp_size &&
+      const bool use_piece_sum = accumulate &&
           (dtype == kHalf || dtype == kBFloat16 || dtype == kFloat || dtype == kDouble);
+      // More inputs per warp: fewer warps that find no piece start. Fewer
+      // inputs per warp: more warps to hide memory latency. Cap at 8 so each
+      // warp's 32-input window looks at least 24 positions ahead. Small inputs
+      // and multi-pass rows use one warp per input; larger single-pass inputs
+      // (num_indices >= 131072) pack 2..8 inputs per warp via ballots.
+      // Do not scale by grid.y: wide unique rows with N <= 65536 stay on
+      // 0-spill one_input, avoiding window overhead on H100 (sm_90).
+      const int positions_per_warp =
+          static_cast<int>(std::clamp<int64_t>(num_indices / 65536, 1, 8));
+      const bool use_window =
+          positions_per_warp > 1 &&
+          static_cast<int64_t>(grid.y) * warp_size * UNROLL >= sliceSize;
+      // Narrow rows (<= 32) use the 1-thread-per-element kernel, except 17..32-element
+      // non-double rows with num_indices >= 131072, where the warp-window
+      // kernel (2..8 inputs/warp) wins on bands (crossover at sliceSize=17) and
+      // unique rows (crossover near sliceSize=24).
+      const bool use_narrow = use_piece_sum && sliceSize <= warp_size &&
+          (sliceSize <= 16 || !use_window || dtype == kDouble);
+      const int64_t counters_per_slice_boundary = use_narrow ? sliceSize : num_feat_tiles;
       // Pieces of a quarter to a half of sqrt(num_indices) inputs keep both
       // piece-summing and boundary-combining loops short. Up to 128 indices are
       // one piece (num_boundaries == 0) and need no scratch or counters.
@@ -1650,7 +1807,7 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
       Tensor counters;
       if (num_boundaries > 0) {
         range = Tensor(at::detail::empty_cuda(linearIndex.sizes(), linearIndex.options()));
-        const int64_t num_counters = num_feat_tiles * num_boundaries;
+        const int64_t num_counters = nElemBefore * counters_per_slice_boundary * num_boundaries;
         counters = Tensor(at::detail::empty_cuda({num_counters}, linearIndex.options().dtype(kInt)));
         const int64_t n_init = std::max(num_indices, num_counters);
         const int init_blocks =
@@ -1694,17 +1851,8 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
 
 #ifndef USE_ROCM
       if (use_piece_sum) {
-        // More inputs per warp: fewer warps that find no piece start. Fewer
-        // inputs per warp: more warps to hide memory latency. Cap at 8 so each
-        // warp's 32-input window looks at least 24 positions ahead.
-        const int positions_per_warp =
-            static_cast<int>(std::clamp<int64_t>(num_indices / 65536, 1, 8));
-        const bool use_window =
-            positions_per_warp > 1 &&
-            static_cast<int64_t>(grid.y) * warp_size * UNROLL >= sliceSize;
-        const dim3 sum_pieces_grid(
-            ceil_div(num_indices, static_cast<int64_t>(indices_per_block * positions_per_warp)),
-            grid.y);
+        const unsigned int window_grid_x = static_cast<unsigned int>(
+            ceil_div(num_indices, static_cast<int64_t>(indices_per_block * positions_per_warp)));
         const uint32_t u_numel = static_cast<uint32_t>(num_indices);
         int* counters_ptr = num_boundaries > 0 ? counters.mutable_data_ptr<int>() : nullptr;
         AT_DISPATCH_V2(
@@ -1716,43 +1864,95 @@ void index_put_with_sort_kernel(Tensor & self, const c10::List<std::optional<Ten
             opmath_t* partial_ptr = nullptr;
             if (num_boundaries > 0) {
               partial_sums = Tensor(at::detail::empty_cuda(
-                  {2, num_boundaries, sliceSize},
+                  {nElemBefore, 2, num_boundaries, sliceSize},
                   expandedValue.options().dtype(toOpMathType(dtype))));
               partial_ptr = partial_sums.mutable_data_ptr<opmath_t>();
             }
-            if (!use_window) {
-              const int64_t tile_step = static_cast<int64_t>(grid.y);
-              for (int64_t tile_offset = 0; tile_offset < num_feat_tiles; tile_offset += tile_step) {
-                const dim3 tile_grid(
-                    grid.x,
-                    static_cast<unsigned int>(std::min<int64_t>(tile_step, num_feat_tiles - tile_offset)),
-                    1);
-                indexing_backward_kernel_sum_pieces_one_input<scalar_t, UNROLL><<<tile_grid, block, 0, stream>>>(
+            const int64_t max_grid_z = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
+            const int64_t partial_slice_stride = 2 * num_boundaries * sliceSize;
+            const int64_t counter_slice_stride = counters_per_slice_boundary * num_boundaries;
+            for (int64_t slice_offset = 0; slice_offset < nElemBefore; slice_offset += max_grid_z) {
+              const unsigned int n_slices =
+                  static_cast<unsigned int>(std::min<int64_t>(max_grid_z, nElemBefore - slice_offset));
+              const scalar_t* val_slice =
+                  expandedValue.const_data_ptr<scalar_t>() + slice_offset * num_indices * sliceSize;
+              scalar_t* self_slice = src_.mutable_data_ptr<scalar_t>() + slice_offset * strideBefore;
+              opmath_t* partial_slice = partial_ptr + slice_offset * partial_slice_stride;
+              int* counters_slice = counters_ptr + slice_offset * counter_slice_stride;
+              if (use_narrow) {
+                const int inputs_per_block = 128 / static_cast<int>(sliceSize);
+                const dim3 narrow_block(
+                    static_cast<unsigned int>(sliceSize),
+                    static_cast<unsigned int>(inputs_per_block));
+                const dim3 narrow_grid(
+                    static_cast<unsigned int>(ceil_div(num_indices, static_cast<int64_t>(inputs_per_block))),
+                    1,
+                    n_slices);
+                indexing_backward_kernel_sum_pieces_narrow<scalar_t><<<narrow_grid, narrow_block, 0, stream>>>(
                   sorted_indices.const_data_ptr<int64_t>(),
                   orig_indices.const_data_ptr<int64_t>(),
-                  expandedValue.const_data_ptr<scalar_t>(),
-                  src_.mutable_data_ptr<scalar_t>(),
-                  partial_ptr,
-                  counters_ptr,
+                  val_slice,
+                  self_slice,
+                  partial_slice,
+                  counters_slice,
                   u_numel,
                   sliceSize,
-                  piece_bits,
-                  tile_offset);
+                  strideBefore,
+                  piece_bits);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
+              } else if (!use_window) {
+                const int64_t tile_step = static_cast<int64_t>(grid.y);
+                auto launch_one_input = [&](auto leading_slices, const dim3& tile_grid, int64_t tile_offset) {
+                  indexing_backward_kernel_sum_pieces_one_input<
+                      scalar_t, UNROLL, decltype(leading_slices)::value><<<tile_grid, block, 0, stream>>>(
+                    sorted_indices.const_data_ptr<int64_t>(),
+                    orig_indices.const_data_ptr<int64_t>(),
+                    val_slice,
+                    self_slice,
+                    partial_slice,
+                    counters_slice,
+                    u_numel,
+                    sliceSize,
+                    piece_bits,
+                    tile_offset,
+                    strideBefore);
+                  C10_CUDA_KERNEL_LAUNCH_CHECK();
+                };
+                for (int64_t tile_offset = 0; tile_offset < num_feat_tiles; tile_offset += tile_step) {
+                  const dim3 tile_grid(
+                      grid.x,
+                      static_cast<unsigned int>(std::min<int64_t>(tile_step, num_feat_tiles - tile_offset)),
+                      n_slices);
+                  if (nElemBefore > 1) {
+                    launch_one_input(std::true_type{}, tile_grid, tile_offset);
+                  } else {
+                    launch_one_input(std::false_type{}, tile_grid, tile_offset);
+                  }
+                }
+              } else {
+                const dim3 win_grid(window_grid_x, grid.y, n_slices);
+                auto launch_window = [&](auto leading_slices) {
+                  indexing_backward_kernel_sum_pieces<
+                      scalar_t, UNROLL, decltype(leading_slices)::value><<<win_grid, block, 0, stream>>>(
+                    sorted_indices.const_data_ptr<int64_t>(),
+                    orig_indices.const_data_ptr<int64_t>(),
+                    val_slice,
+                    self_slice,
+                    partial_slice,
+                    counters_slice,
+                    u_numel,
+                    sliceSize,
+                    piece_bits,
+                    positions_per_warp,
+                    strideBefore);
+                  C10_CUDA_KERNEL_LAUNCH_CHECK();
+                };
+                if (nElemBefore > 1) {
+                  launch_window(std::true_type{});
+                } else {
+                  launch_window(std::false_type{});
+                }
               }
-            } else {
-              indexing_backward_kernel_sum_pieces<scalar_t, UNROLL><<<sum_pieces_grid, block, 0, stream>>>(
-                sorted_indices.const_data_ptr<int64_t>(),
-                orig_indices.const_data_ptr<int64_t>(),
-                expandedValue.const_data_ptr<scalar_t>(),
-                src_.mutable_data_ptr<scalar_t>(),
-                partial_ptr,
-                counters_ptr,
-                u_numel,
-                sliceSize,
-                piece_bits,
-                positions_per_warp);
-              C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
           }),
           AT_EXPAND(AT_FLOATING_TYPES),
