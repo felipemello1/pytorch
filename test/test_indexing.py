@@ -19,6 +19,7 @@ from torch.testing._internal.common_device_type import (
     dtypesIfCUDA,
     dtypesIfMPS,
     dtypesIfXPU,
+    expectedFailureIfRocm,
     expectedFailureMPS,
     instantiate_device_type_tests,
     largeMPSBufferTest,
@@ -46,6 +47,8 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
     subtest,
     TEST_ACCELERATOR,
+    TEST_CUDA_GRAPH,
+    TEST_WITH_ROCM,
     TestCase,
     xfailIfTorchDynamo,
 )
@@ -1145,7 +1148,8 @@ class TestIndexingDevice(TestCase):
 
     @onlyAccelerator
     @expectedFailureMPS
-    def test_index_put_large_indices(self, device):
+    @dtypes(torch.bfloat16, torch.float32)
+    def test_index_put_large_indices(self, device, dtype):
         def generate_indices(num_indices: int, index_range: int):
             indices = []
             for _ in range(num_indices):
@@ -1156,16 +1160,21 @@ class TestIndexingDevice(TestCase):
         num_indices = 401988
         max_index_range = 2000
         target_index_range = [16, 256, 2000]
-        # BFloat16
         for generated_index_range in target_index_range:
             # create CPU tensors
             a_tensor_size = (max_index_range, 256)
-            a = torch.randn(a_tensor_size, dtype=torch.bfloat16)
+            a = torch.randint(-4, 5, a_tensor_size, dtype=torch.int8).to(dtype)
             b = generate_indices(
                 num_indices=num_indices, index_range=generated_index_range
             )
+            # About 32 small integers per output element: every partial sum
+            # is exact in bfloat16, in any order and in any sum dtype.
             c_tensor_size = (num_indices, 256)
-            c = torch.randn(c_tensor_size, dtype=torch.bfloat16)
+            keep = 32 * generated_index_range / num_indices
+            c = torch.randint(-3, 4, c_tensor_size, dtype=torch.int8) * (
+                torch.rand(c_tensor_size) < keep
+            )
+            c = c.to(dtype)
             # create GPU copies
             a_dev = a.to(device)
             b_dev = b.to(device)
@@ -1173,28 +1182,7 @@ class TestIndexingDevice(TestCase):
             # run
             a.index_put_(indices=[b], values=c, accumulate=True)
             a_dev.index_put_(indices=[b_dev], values=c_dev, accumulate=True)
-            self.assertEqual(a_dev.cpu(), a)
-
-        # Float32
-        for generated_index_range in target_index_range:
-            # create CPU tensors
-            a_tensor_size = (max_index_range, 256)
-            a = torch.randn(a_tensor_size, dtype=torch.float32)
-            b = generate_indices(
-                num_indices=num_indices, index_range=generated_index_range
-            )
-            c_tensor_size = (num_indices, 256)
-            c = torch.randn(c_tensor_size, dtype=torch.float32)
-            # create GPU copies
-            a_dev = a.to(device)
-            b_dev = b.to(device)
-            c_dev = c.to(device)
-            # run
-            torch.use_deterministic_algorithms(True)
-            a.index_put_(indices=[b], values=c, accumulate=True)
-            torch.use_deterministic_algorithms(False)
-            a_dev.index_put_(indices=[b_dev], values=c_dev, accumulate=True)
-            self.assertEqual(a_dev.cpu(), a)
+            self.assertEqual(a_dev.cpu(), a, atol=0, rtol=0)
 
     @onlyAccelerator
     def test_index_put_accumulate_non_contiguous(self, device):
@@ -2442,16 +2430,16 @@ class TestIndexingCUDA(TestCase):
         if not evaluate_gfx_arch_within(["gfx942", "gfx950"]):
             self.skipTest("requires the MI300x/MI350x sorted index_add path")
 
-    def _ran_sorted_index_add(self, fn):
+    def _ran_cuda_kernel(self, kernel_name, fn):
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CUDA]
         ) as prof:
             fn()
             torch.cuda.synchronize()
-        return any(
-            "index_add_sorted_prepare_sort_kernel" in event.name
-            for event in prof.events()
-        )
+        return any(kernel_name in event.name for event in prof.events())
+
+    def _ran_sorted_index_add(self, fn):
+        return self._ran_cuda_kernel("index_add_sorted_prepare_sort_kernel", fn)
 
     def _sorted_index_add_index(self, pattern, num_indices, device):
         if pattern == "single_row":
@@ -2760,6 +2748,328 @@ class TestIndexingCUDA(TestCase):
                 for step in (2, 3):
                     idx = torch.randint(-1024, 1024, (n * step,), device=device)[::step]
                     self.assertEqual(src[idx], src.cpu()[idx.cpu()], atol=0, rtol=0)
+
+    def _index_put_accumulate_case(
+        self, device, dtype, pattern, row_elems=130, num_indices=200000
+    ):
+        # Run lengths sit around multiples of 128, the piece size that
+        # index_put_with_sort_kernel picks for 20000 to 200000 inputs: whole,
+        # cut and continued pieces all occur.
+        if pattern == "unique":
+            num_rows = num_indices
+            index = torch.randperm(num_indices, device=device)
+        elif pattern == "single_row":
+            num_rows = 3
+            index = torch.ones(num_indices, device=device, dtype=torch.long)
+        elif pattern == "hot_row":
+            num_rows = 1000
+            index = torch.randint(0, num_rows, (num_indices,), device=device)
+            index[: num_indices // 2] = 7
+        else:
+            self.assertEqual(pattern, "run_length_edges")
+            lengths = [1, 2, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025]
+            lengths *= num_indices // 5000
+            lengths += [1] * (num_indices - sum(lengths))
+            num_rows = len(lengths)
+            rows = torch.randperm(num_rows, device=device)
+            index = rows.repeat_interleave(torch.tensor(lengths, device=device))
+        index = index[torch.randperm(num_indices, device=device)]
+
+        # About 32 small integers per output element keep every partial sum exact in bf16.
+        keep = (32.0 / torch.bincount(index, minlength=num_rows)[index]).clamp(max=1)
+        mask = torch.rand((num_indices, row_elems), device=device) < keep[:, None]
+        source = (
+            torch.randint(-3, 4, mask.shape, device=device, dtype=torch.int8) * mask
+        ).to(dtype)
+        target = torch.randint(
+            -4, 5, (num_rows, row_elems), device=device, dtype=torch.int8
+        ).to(dtype)
+        return target, index, source
+
+    def _check_index_put_accumulate(
+        self,
+        target,
+        indices,
+        source,
+        *,
+        expect_sum_pieces=True,
+        kernel_name="indexing_backward_kernel_sum_pieces",
+    ):
+        # The aten op takes None in `indices`, for dims that are not indexed.
+        cpu_indices = [None if index is None else index.cpu() for index in indices]
+        ref_dtype = torch.complex128 if target.is_complex() else torch.float64
+        expected = torch.ops.aten.index_put_(
+            target.cpu().to(ref_dtype), cpu_indices, source.cpu().to(ref_dtype), True
+        ).to(target.dtype)
+        ran_kernel = self._ran_cuda_kernel(
+            kernel_name,
+            lambda: torch.ops.aten.index_put_(target, list(indices), source, True),
+        )
+        self.assertEqual(ran_kernel, expect_sum_pieces and not TEST_WITH_ROCM)
+        self.assertEqual(target.cpu(), expected, atol=0, rtol=0)
+
+    @dtypes(torch.half, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("pattern", ["unique", "single_row", "hot_row", "run_length_edges"])
+    # index_put_with_sort_kernel dispatches one_input (20000 / 65536 == 0 -> 1)
+    # and the window kernel (200000 / 65536 == 3).
+    @parametrize("num_indices", [20000, 200000])
+    def test_index_put_accumulate_duplicates(self, device, dtype, pattern, num_indices):
+        target, index, source = self._index_put_accumulate_case(
+            device, dtype, pattern, num_indices=num_indices
+        )
+        kernel_name = (
+            "indexing_backward_kernel_sum_pieces_one_input<"
+            if num_indices == 20000
+            else "indexing_backward_kernel_sum_pieces<"
+        )
+        self._check_index_put_accumulate(
+            target, (index,), source, kernel_name=kernel_name
+        )
+
+    @parametrize(
+        "case",
+        [
+            "negative_indices",
+            "int32_indices",
+            "two_index_tensors",
+            "non_adjacent_indices",
+            "leading_dim_of_1",
+            "trailing_dims",
+            "non_contiguous_self",
+            "non_contiguous_source",
+            "row_elems_33",
+            "row_elems_32",
+            "int64_dtype",
+            "complex_dtype",
+            "no_indices",
+        ],
+    )
+    def test_index_put_accumulate_dispatch(self, device, case):
+        row_elems = {"row_elems_33": 33, "row_elems_32": 32}.get(case, 130)
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.bfloat16, "run_length_edges", row_elems
+        )
+        indices = (index,)
+        expect_sum_pieces = True
+        if case == "negative_indices":
+            indices = (index - target.shape[0],)
+        elif case == "int32_indices":
+            indices = (index.int(),)
+        elif case == "two_index_tensors":
+            target = torch.stack([target, target + 1])
+            indices = (index % 2, index)
+        elif case == "non_adjacent_indices":
+            # Indexing dims 0 and 2 sums into a permuted copy of target.
+            target = torch.stack([target, target + 1], dim=-1)
+            indices = (index, None, index % 2)
+        elif case == "leading_dim_of_1":
+            target = target.unsqueeze(0)
+            source = source.unsqueeze(0)
+            indices = (None, index)
+        elif case == "trailing_dims":
+            target = target.view(-1, 5, 26)
+            source = source.view(-1, 5, 26)
+        elif case == "non_contiguous_self":
+            target = target.t().contiguous().t()
+        elif case == "non_contiguous_source":
+            source = source.t().contiguous().t()
+        elif case == "row_elems_32":
+            expect_sum_pieces = False
+        elif case == "int64_dtype":
+            target = target.long()
+            source = source.long()
+            expect_sum_pieces = False
+        elif case == "complex_dtype":
+            target = torch.complex(target.float(), -target.float())
+            source = torch.complex(source.float(), source.float())
+            expect_sum_pieces = False
+        elif case == "no_indices":
+            indices = (index[:0],)
+            source = source[:0]
+            expect_sum_pieces = False
+
+        self._check_index_put_accumulate(
+            target, indices, source, expect_sum_pieces=expect_sum_pieces
+        )
+
+    def test_index_put_accumulate_float8_stays_off_sum_pieces(self, device):
+        # Float8 must stay off the floating-point sum_pieces path even when sliceSize > 32.
+        target = torch.zeros((4, 64), device=device, dtype=torch.float8_e4m3fn)
+        index = torch.tensor([0, 2, 0, 1], device=device)
+        source = torch.ones((4, 64), device=device, dtype=torch.float8_e4m3fn)
+        ran_sum_pieces = self._ran_cuda_kernel(
+            "indexing_backward_kernel_sum_pieces",
+            lambda: torch.ops.aten.index_put_(target, [index], source, True),
+        )
+        self.assertFalse(ran_sum_pieces)
+
+    def test_index_put_accumulate_max_window(self, device):
+        # 524,288 / 65536 = 8 inputs per warp, hitting lane 7
+        # (the last lane that owns a piece).
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.bfloat16, "unique", row_elems=130, num_indices=524288
+        )
+        self._check_index_put_accumulate(
+            target,
+            (index,),
+            source,
+            kernel_name="indexing_backward_kernel_sum_pieces<",
+        )
+
+    @parametrize("num_indices", [128, 129])
+    def test_index_put_accumulate_one_piece_boundary_edge(self, device, num_indices):
+        # 128 inputs stay in one piece (num_boundaries == 0, no init/counters);
+        # 129 inputs on one row cross boundary 0 and exercise fused combine.
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.bfloat16, "single_row", row_elems=130, num_indices=num_indices
+        )
+        ran_init = self._ran_cuda_kernel(
+            "indexing_backward_init_range_and_counters_kernel",
+            lambda: torch.ops.aten.index_put_(
+                target.clone(), [index], source, True
+            ),
+        )
+        self.assertEqual(ran_init, (num_indices == 129) and not TEST_WITH_ROCM)
+        self._check_index_put_accumulate(
+            target,
+            (index,),
+            source,
+            kernel_name="indexing_backward_kernel_sum_pieces_one_input<",
+        )
+
+    def test_index_put_accumulate_leading_slice(self, device):
+        # target[:, index] += source keeps indexing_backward_kernel.
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.bfloat16, "run_length_edges"
+        )
+        target = target.unsqueeze(0).repeat(2, 1, 1)
+        source = torch.stack([source, -source])
+        expected = (
+            target.cpu().double().index_add_(1, index.cpu(), source.cpu().double())
+        ).to(target.dtype)
+        ran_sum_pieces = self._ran_cuda_kernel(
+            "indexing_backward_kernel_sum_pieces",
+            lambda: torch.ops.aten.index_put_(target, [None, index], source, True),
+        )
+        self.assertFalse(ran_sum_pieces)
+        self.assertEqual(target.cpu(), expected, atol=0, rtol=0)
+
+    def test_index_add_deterministic_sums_pieces(self, device):
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.bfloat16, "run_length_edges"
+        )
+        expected = (
+            target.cpu().double().index_add_(0, index.cpu(), source.cpu().double())
+        ).to(target.dtype)
+        with DeterministicGuard(True):
+            ran_sum_pieces = self._ran_cuda_kernel(
+                "indexing_backward_kernel_sum_pieces<",
+                lambda: target.index_add_(0, index, source),
+            )
+        self.assertEqual(ran_sum_pieces, not TEST_WITH_ROCM)
+        self.assertEqual(target.cpu(), expected, atol=0, rtol=0)
+
+    @expectedFailureIfRocm
+    @dtypes(torch.half, torch.bfloat16)
+    def test_index_backward_sums_duplicates_in_float(self, device, dtype):
+        # A running sum of equal values stops growing at 256 * value in bf16 and
+        # at 2048 * value in half. Sums of up to 90000 values need float.
+        num_indices, num_rows, row_elems = 100000, 10, 130
+        index = torch.randint(0, num_rows, (num_indices,), device=device)
+        index[: 9 * num_indices // 10] = 2
+        feature_values = (torch.arange(row_elems, device=device).remainder(4) + 1) / 64
+        grad = feature_values.to(dtype).expand(num_indices, row_elems).contiguous()
+        weight = torch.zeros(
+            (num_rows, row_elems), device=device, dtype=dtype, requires_grad=True
+        )
+        counts = torch.bincount(index, minlength=num_rows).double()
+        expected = (counts.unsqueeze(1) * feature_values.double()).to(dtype)
+
+        weight[index].backward(grad)
+
+        self.assertEqual(weight.grad, expected, atol=0, rtol=0)
+
+    @skipCUDAIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_index_put_accumulate_cuda_graph(self, device):
+        # The graph is recorded with unique indices and replayed across varied
+        # cut patterns: the recorded launches may not depend on the index values
+        # and counters must be reset on every replay.
+        target, index, source = self._index_put_accumulate_case(
+            device, torch.float32, "unique"
+        )
+        initial = target.clone()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            target.copy_(initial)
+            target.index_put_((index,), source, accumulate=True)
+
+        for pattern in ("single_row", "two_halves", "hot_row", "unique"):
+            if pattern == "single_row":
+                index.fill_(5)
+            elif pattern == "two_halves":
+                half = index.numel() // 2
+                index[:half] = 2
+                index[half:] = 9
+            elif pattern == "hot_row":
+                index.random_(0, 1000)
+                index[: index.numel() // 2] = 7
+            else:
+                index.copy_(torch.randperm(index.numel(), device=device))
+            graph.replay()
+            expected = (
+                initial.cpu().double().index_add_(0, index.cpu(), source.cpu().double())
+            )
+            self.assertEqual(target.cpu(), expected.float(), atol=0, rtol=0)
+
+    @serialTest()
+    @largeTensorTest("4GB", "cuda")
+    def test_index_put_accumulate_two_feature_passes(self, device):
+        # 65535 * 128 + 1 features exceed one grid.y pass: the guard must route
+        # to one_input (not window) and advance the counter index across passes
+        # for the cut run of 129 inputs on row 0.
+        num_features = 65535 * 128 + 1
+        index = torch.tensor([0] * 129 + [1], device=device)
+        target = torch.zeros(2, num_features, device=device, dtype=torch.bfloat16)
+        source = torch.ones(130, num_features, device=device, dtype=torch.bfloat16)
+        ran_one_input = self._ran_cuda_kernel(
+            "indexing_backward_kernel_sum_pieces_one_input<",
+            lambda: target.index_put_((index,), source, accumulate=True),
+        )
+        self.assertEqual(ran_one_input, not TEST_WITH_ROCM)
+        self.assertTrue(target[0].eq(129).all())
+        self.assertTrue(target[1].eq(1).all())
+
+    @serialTest()
+    @largeTensorTest("8GB", "cuda")
+    def test_index_put_accumulate_large_offsets(self, device):
+        # source has more than 2^31 elements, so the offsets of its rows need 64 bits.
+        num_indices, row_elems = (1 << 24) + 3, 130
+        num_rows = num_indices // 8
+        index = torch.randint(0, num_rows, (num_indices,), device=device)
+        index[: num_indices // 4] = 1
+        keep = (32.0 / torch.bincount(index, minlength=num_rows)[index]).clamp(max=1)
+        row_values = torch.randint(-1, 2, (num_indices,), device=device)
+        row_values = (
+            row_values * (torch.rand(num_indices, device=device) < keep)
+        ).float()
+        feature_values = (
+            torch.arange(row_elems, device=device).remainder(3) + 1
+        ).float()
+        source = row_values.bfloat16().unsqueeze(1) * feature_values.bfloat16()
+        self.assertGreater(source.numel(), torch.iinfo(torch.int32).max)
+        target = torch.zeros((num_rows, row_elems), device=device, dtype=torch.bfloat16)
+        row_sums = torch.zeros(num_rows, device=device).index_add_(0, index, row_values)
+        expected = (row_sums.unsqueeze(1) * feature_values).bfloat16()
+
+        ran_window = self._ran_cuda_kernel(
+            "indexing_backward_kernel_sum_pieces<",
+            lambda: target.index_put_((index,), source, accumulate=True),
+        )
+        self.assertEqual(ran_window, not TEST_WITH_ROCM)
+        self.assertEqual(target, expected, atol=0, rtol=0)
 
 
 # The tests below are from NumPy test_indexing.py with some modifications to
