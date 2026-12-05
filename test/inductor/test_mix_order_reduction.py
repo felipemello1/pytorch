@@ -1722,6 +1722,33 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
 
+    @inductor_config.patch(benchmark_fusion=True)
+    def test_benchmark_fusion_keeps_mix_order_reduction(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w):
+            x = x.float()
+            rsqrt = torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + 1e-6)
+            return (x * rsqrt * (1.0 + w.float())).to(torch.bfloat16)
+
+        x = torch.randn(
+            8192, 4096, dtype=torch.bfloat16, device=GPU_TYPE, requires_grad=True
+        )
+        w = torch.randn(4096, dtype=torch.bfloat16, device=GPU_TYPE, requires_grad=True)
+        dy = torch.randn_like(x)
+
+        def fwd_bwd(fn):
+            x.grad = w.grad = None
+            fn(x, w).backward(dy)
+            return x.grad.clone(), w.grad.clone()
+
+        ref = fwd_bwd(f)
+        act = fwd_bwd(torch.compile(f))
+
+        self.assertTrue(same(ref, act, tol=1e-2))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+
 
 class OverFusionTest(TestBase):
     """
