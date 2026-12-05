@@ -113,15 +113,21 @@ class DeterministicTest(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["select_algorithm_autotune"] > 0)
 
-    def test_pointwise_coordesc_tuning(self):
-        @torch.compile(mode="max-autotune")
-        def f(x):
-            return x + 1
+    @parametrize("deterministic", [False, True])
+    def test_pointwise_coordesc_tuning(self, deterministic):
+        with inductor_config.patch(deterministic=deterministic):
 
-        x = torch.randn(2048, device=GPU_TYPE)
-        self.assertEqual(f(x), x + 1)
+            @torch.compile(mode="max-autotune")
+            def f(x):
+                return x + 1
 
-        self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
+            x = torch.randn(2048, device=GPU_TYPE)
+            self.assertEqual(f(x), x + 1)
+
+            if deterministic:
+                self.assertEqual(counters["inductor"]["coordesc_tuning_bench"], 0)
+            else:
+                self.assertGreater(counters["inductor"]["coordesc_tuning_bench"], 0)
 
     @parametrize("deterministic", [False, True])
     def test_reduction_coordesc_tuning(self, deterministic):
@@ -156,34 +162,77 @@ class DeterministicTest(TestCase):
         # Deterministic mode alone keeps FMA contraction.
         self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
 
-    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
-    def test_pointwise_config_numerics(self):
+    @parametrize("enable_fp_fusion", [False, True])
+    def test_pointwise_config_numerics(self, enable_fp_fusion):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
 
         x = torch.randn(16384, device=GPU_TYPE)
         buf = torch.randn(16384, device=GPU_TYPE)
-        xblocks, outs = [], []
-        # Force opposite timing winners (smallest vs largest XBLOCK).
-        for prefer_small in (True, False):
-            seen = set()
+        with inductor_config.patch(
+            {"deterministic": True, "triton.enable_fp_fusion": enable_fp_fusion}
+        ):
+            if enable_fp_fusion:
+                seen = set()
 
-            def bench(self, launcher, *args, **kwargs):
-                xblock = launcher.config.kwargs["XBLOCK"]
-                seen.add(xblock)
-                return float(xblock) if prefer_small else 1.0 / xblock
+                def bench(self, launcher, *args, **kwargs):
+                    seen.add(launcher.config.kwargs["XBLOCK"])
+                    return 1.0
 
-            torch._dynamo.reset()
-            with (
-                fresh_cache(),
-                unittest.mock.patch.object(CachingAutotuner, "bench", bench),
-            ):
-                outs.append(torch.compile(fn, dynamic=True)(x, buf))
-            xblocks.append(min(seen) if prefer_small else max(seen))
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    unittest.mock.patch.object(CachingAutotuner, "bench", bench),
+                ):
+                    torch.compile(fn, dynamic=True)(x, buf)
+                self.assertEqual(seen, set())
+                return
 
-        self.assertNotEqual(xblocks[0], xblocks[1])
-        self.assertEqual(outs[0].view(torch.int32), outs[1].view(torch.int32))
+            xblocks, outs = [], []
+            # Force opposite timing winners (smallest vs largest XBLOCK).
+            for prefer_small in (True, False):
+                seen = set()
+
+                def bench(self, launcher, *args, **kwargs):
+                    xblock = launcher.config.kwargs["XBLOCK"]
+                    seen.add(xblock)
+                    return float(xblock) if prefer_small else 1.0 / xblock
+
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    unittest.mock.patch.object(CachingAutotuner, "bench", bench),
+                ):
+                    outs.append(torch.compile(fn, dynamic=True)(x, buf))
+                xblocks.append(min(seen) if prefer_small else max(seen))
+
+            self.assertNotEqual(xblocks[0], xblocks[1])
+            self.assertEqual(outs[0].view(torch.int32), outs[1].view(torch.int32))
+
+    @inductor_config.patch(deterministic=True)
+    def test_foreach_deterministic_max_autotune_skips_bench(self):
+        # Foreach kernels must also pin a single num_warps config under max-autotune
+        # while FP fusion is enabled.
+        xs = [torch.randn(1024, device=GPU_TYPE) for _ in range(4)]
+        ys = [torch.randn(1024, device=GPU_TYPE) for _ in range(4)]
+        seen = []
+
+        def bench(self, launcher, *args, **kwargs):
+            seen.append(launcher.config.num_warps)
+            return 1.0
+
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            unittest.mock.patch.object(CachingAutotuner, "bench", bench),
+        ):
+            out = torch.compile(
+                lambda a, b: torch._foreach_add(a, b), mode="max-autotune"
+            )(xs, ys)
+
+        self.assertEqual(seen, [])
+        self.assertEqual(out, torch._foreach_add(xs, ys))
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True)

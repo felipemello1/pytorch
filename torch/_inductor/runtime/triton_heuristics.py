@@ -2359,6 +2359,10 @@ class CachingAutotuner(KernelInterface):
 
         # Phase 2: Re-tune num_warps/num_stages with finalized block sizes.
         # Block sizes are now optimal — find the best warp/stage pair for them.
+        # TODO: skip this for pointwise sub-kernels when _pin_one_pointwise_config
+        # is True: num_warps changes elements per thread, which can shift FMAs.
+        # Kept because test_deterministic_mode_preserves_runtime_autotune expects
+        # combo kernels to retain runtime autotuning in deterministic mode.
         warp_stage_candidates = self.inductor_meta.get("combo_warp_stage_candidates")
         log.debug(
             "  Phase 2: blocks=%s, trying %d warp/stage pairs",
@@ -2668,15 +2672,19 @@ class CachingAutotuner(KernelInterface):
             HeuristicType.FIXED,
         ):
             return False
-        # Deterministic mode (and strict numerics) forbid tuning RBLOCK / num_warps for
-        # reductions because those knobs shift numerics.
-        if (
-            self.deterministic_mode or "strict_reduction_rblock" in self.inductor_meta
-        ) and self.heuristic_type in (
+        is_reduction = self.heuristic_type in (
             HeuristicType.REDUCTION,
             HeuristicType.PERSISTENT_REDUCTION,
             HeuristicType.SPLIT_SCAN,
+        )
+        # Tuning by timing shifts numerics: always for reductions, and for pointwise
+        # kernels when deterministic mode pins a single config.
+        if (self.deterministic_mode and is_reduction) or _pin_one_pointwise_config(
+            self.inductor_meta, self.triton_meta
         ):
+            return False
+        # Strict numerics forbid tuning RBLOCK / num_warps for reductions.
+        if "strict_reduction_rblock" in self.inductor_meta and is_reduction:
             return False
         return True
 
@@ -5275,6 +5283,19 @@ def _maybe_filter_configs_for_tma_restrictions(
     return configs
 
 
+def _pin_one_pointwise_config(
+    inductor_meta: InductorMeta, triton_meta: TritonMeta
+) -> bool:
+    """True when pointwise autotuning must stay pinned to one config.
+
+    In deterministic mode with FP fusion enabled, block size and num_warps change
+    elements per thread and can alter FMA contraction from run to run.
+    """
+    return bool(inductor_meta.get("deterministic")) and triton_meta.get(
+        "enable_fp_fusion", True
+    )
+
+
 def pointwise(
     size_hints,
     triton_meta: TritonMeta,
@@ -5338,6 +5359,9 @@ def pointwise(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
+    if _pin_one_pointwise_config(inductor_meta, triton_meta):
+        # Slice after the TMA filter so the kept config stays valid for TMA.
+        configs = configs[:1]
     if return_configs:
         return configs
 
@@ -5935,10 +5959,12 @@ def foreach(
     inductor_meta = {} if inductor_meta is None else inductor_meta
     configs = []
 
-    # Naive autotuning path for num_warps
+    # Naive autotuning path for num_warps; keep a fixed config when deterministic
+    # pointwise pinning is active (num_warps changes elements per thread, which can
+    # change FMA contraction).
     if not (
         inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
-    ):
+    ) or _pin_one_pointwise_config(inductor_meta, triton_meta):
         configs.append(triton.Config({}, num_stages=1, num_warps=8))
     else:
         for warps in [1, 2, 4, 8]:
