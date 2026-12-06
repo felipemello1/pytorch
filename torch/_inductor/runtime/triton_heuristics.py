@@ -457,22 +457,56 @@ def _combo_has_reduction_subkernel(inductor_meta: InductorMeta) -> bool:
     )
 
 
+def _cuda_max_blocks_per_sm(cc: int) -> int:
+    """Max resident blocks per SM for CUDA SM80+ (cuda_occupancy.h
+    cudaOccMaxBlocksPerMultiprocessor; returns 32 when unknown).
+
+    TODO: expose cudaDeviceProp::maxBlocksPerMultiProcessor on DeviceProperties.
+    """
+    major, minor = divmod(cc, 10)
+    if major == 8:
+        return 32 if minor == 0 else (24 if minor == 9 else 16)
+    if major == 9:
+        return 32
+    if major == 10:
+        return 24 if minor == 1 else 32
+    if major == 11:
+        return 24 if minor == 0 else 32
+    if major == 12:
+        return 24
+    return 32
+
+
 def _could_dynamic_scale_rblock(
     *,
-    size_hints: list[int] | None,
+    size_hints: dict[str, int] | list[int] | None,
     heuristic_type: HeuristicType,
     device_prop: DeviceProperties | None,
     inductor_meta: InductorMeta,
 ) -> bool:
-    return (
-        device_prop is not None
-        and not inductor_meta.get("deterministic", False)
-        and inductor_meta.get("dynamic_scale_rblock", True)
-        and not inductor_meta.get("persistent_reduction")
+    is_reduction = (
+        not inductor_meta.get("persistent_reduction")
         and heuristic_type == HeuristicType.REDUCTION
         # Combo kernels with per-subkernel blocks set size_hints=None but
         # carry per-subkernel size hints in combo_grid_meta.
         and (size_hints is not None or _combo_has_reduction_subkernel(inductor_meta))
+    )
+    # TODO: measure and enable persistent XBLOCK scaling on ROCm (hip).
+    is_persistent_1d = (
+        device_prop is not None
+        and device_prop.type == "cuda"
+        and heuristic_type == HeuristicType.PERSISTENT_REDUCTION
+        and isinstance(size_hints, dict)
+        and get_pointwise_prefixes(size_hints) == ("x",)
+        and "combo_grid_meta" not in inductor_meta
+        and not inductor_meta.get("RSPLIT_SIZE")
+        and not inductor_meta.get("no_x_dim")
+    )
+    return (
+        device_prop is not None
+        and not inductor_meta.get("deterministic", False)
+        and inductor_meta.get("dynamic_scale_rblock", True)
+        and (is_reduction or is_persistent_1d)
         # Disable for Intel as Triton is not ready to return n_regs for a compiled_binary.
         and device_prop.type in ["cuda", "hip"]
         and bool(device_prop.major)
@@ -1053,8 +1087,8 @@ class CachingAutotuner(KernelInterface):
 
     @functools.cached_property
     def _could_rblock_scale(self) -> bool:
-        """Whether ``_dynamic_scale_rblock`` should attempt occupancy-
-        driven rblock halving for this autotuner.
+        """Whether ``_dynamic_scale_rblock`` should attempt occupancy-driven block
+        halving (R*_BLOCK for reductions, XBLOCK for 1D persistent reductions).
         """
         if "strict_reduction_rblock" in self.inductor_meta:
             # Strict numerics: don't scale/tune R0_BLOCK for reductions (it shifts the order).
@@ -1072,8 +1106,63 @@ class CachingAutotuner(KernelInterface):
         reduction sub-kernel; these carry size_hints=None at the autotuner level."""
         return _combo_has_reduction_subkernel(self.inductor_meta)
 
+    def _persistent_xblock_scale_candidate(
+        self,
+        triton_config: Config,
+        compiled_binary: Any,
+        nreg: int,
+    ) -> Config | None:
+        """Return a halved-XBLOCK candidate for a register-limited 1-warp persistent reduction."""
+        # Restrict to 1-warp inner persistent reductions (e.g. rnumel in [256, 512]),
+        # where a single default config packs 1024 elements into one warp and
+        # register pressure directly halves SM occupancy. Multi-warp configs are
+        # already autotuned across multiple XBLOCKs.
+        if triton_config.num_warps != 1:
+            return None
+        xblock = triton_config.kwargs.get("XBLOCK")
+        if xblock is None or xblock <= 1:
+            return None
+        new_xblock = xblock // 2
+        tma_min = (self.inductor_meta.get("tma_min_block_sizes") or {}).get("XBLOCK", 1)
+        min_xblock = max(self.inductor_meta.get("min_xblock") or 1, tma_min)
+        if new_xblock < min_xblock:
+            return None
+        device_prop = self.device_props
+        warp_size = device_prop.warp_size
+        xnumel = self.size_hints["x"]
+        if (xnumel + new_xblock - 1) // new_xblock > 2147483647:
+            return None
+        n_spills = getattr(compiled_binary, "n_spills", 0) or 0
+        max_blocks_cap = _cuda_max_blocks_per_sm(device_prop.cc)
+        max_warps_per_sm = min(
+            device_prop.max_threads_per_multi_processor // warp_size,
+            max_blocks_cap * triton_config.num_warps,
+        )
+        reg_limit = device_prop.regs_per_multiprocessor // (
+            max_warps_per_sm * warp_size
+        )
+        # Register spills hurt at any grid size; otherwise halve only when
+        # registers cap SM occupancy and there are enough blocks for occupancy to matter.
+        if nreg <= reg_limit and n_spills == 0:
+            return None
+        total_block = (xnumel + xblock - 1) // xblock
+        nreg_per_block = nreg * warp_size * triton_config.num_warps
+        max_blocks_per_sm = max(
+            min(max_blocks_cap, device_prop.regs_per_multiprocessor // nreg_per_block),
+            1,
+        )
+        if (
+            n_spills == 0
+            and total_block <= max_blocks_per_sm * device_prop.multi_processor_count
+        ):
+            return None
+        new_config = copy.deepcopy(triton_config)
+        new_config.kwargs["XBLOCK"] = new_xblock
+        return new_config
+
     def _iter_rblock_scale_candidates(self):
-        """Yield new configs with halved rblock for occupancy improvement.
+        """Yield configs with a halved R*_BLOCK (reductions) or halved XBLOCK
+        (1-warp 1D persistent reductions) for occupancy improvement.
 
         Caller is responsible for gating on ``self._could_rblock_scale``.
         """
@@ -1104,91 +1193,102 @@ class CachingAutotuner(KernelInterface):
         for result in self.compile_results:
             triton_config = result.config
             compiled_binary = result.kernel
-            if combo_meta is not None:
-                # Combo grid sums each sub-kernel's blocks (SequentialFlatten);
-                # xnumel_i is None for dynamic shapes, so those dims are skipped.
-                total_block = 0
-                for i in range(combo_meta["num_kernels"]):
-                    xnumel = combo_meta.get(f"xnumel_{i}")
-                    if isinstance(xnumel, int):
-                        xblock = triton_config.kwargs.get(f"XBLOCK_{i}", 1)
-                        total_block += (xnumel + xblock - 1) // xblock
-            else:
-                if len(self.size_hints) < 2:
-                    raise AssertionError(
-                        f"Expected at least 2 size_hints, got {len(self.size_hints)}"
-                    )
-                xblock = triton_config.kwargs.get("XBLOCK", 1)
-                total_block = (self.size_hints["x"] + xblock - 1) // xblock
-            # Tunable reduction blocks. Combo's per-subkernel kwargs are suffixed
-            # (R0_BLOCK_0, R1_BLOCK_0, R0_BLOCK_1, ...); persistent/pointwise
-            # sub-kernels carry no R*_BLOCK kwarg so they drop out naturally. Same
-            # rule for both paths.
-            reduction_kwargs = [
-                kwarg for kwarg in triton_config.kwargs if kwarg.startswith("R")
-            ]
-            if not reduction_kwargs:
-                continue
-            rblocks = [triton_config.kwargs[kwarg] for kwarg in reduction_kwargs]
             nreg = getattr(compiled_binary, "n_regs", None)
-            if nreg is None:
+            if not nreg:
                 continue
 
-            # make sure rblocks are not too small
-            if conditional_product(*rblocks) <= 64:
-                continue
+            if self.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+                new_config = self._persistent_xblock_scale_candidate(
+                    triton_config, compiled_binary, nreg
+                )
+                if new_config is None:
+                    continue
+                scaled_kwarg = "XBLOCK"
+                reduction_kwargs: list[str] = []
+                min_rblock = None
+            else:
+                if combo_meta is not None:
+                    # Combo grid sums each sub-kernel's blocks (SequentialFlatten);
+                    # xnumel_i is None for dynamic shapes, so those dims are skipped.
+                    total_block = 0
+                    for i in range(combo_meta["num_kernels"]):
+                        xnumel = combo_meta.get(f"xnumel_{i}")
+                        if isinstance(xnumel, int):
+                            xblock = triton_config.kwargs.get(f"XBLOCK_{i}", 1)
+                            total_block += (xnumel + xblock - 1) // xblock
+                else:
+                    if len(self.size_hints) < 2:
+                        raise AssertionError(
+                            f"Expected at least 2 size_hints, got {len(self.size_hints)}"
+                        )
+                    xblock = triton_config.kwargs.get("XBLOCK", 1)
+                    total_block = (self.size_hints["x"] + xblock - 1) // xblock
+                # Tunable reduction blocks. Combo's per-subkernel kwargs are suffixed
+                # (R0_BLOCK_0, R1_BLOCK_0, R0_BLOCK_1, ...); persistent/pointwise
+                # sub-kernels carry no R*_BLOCK kwarg so they drop out naturally. Same
+                # rule for both paths.
+                reduction_kwargs = [
+                    kwarg for kwarg in triton_config.kwargs if kwarg.startswith("R")
+                ]
+                if not reduction_kwargs:
+                    continue
+                rblocks = [triton_config.kwargs[kwarg] for kwarg in reduction_kwargs]
 
-            # each SM of A100 has 65536 32-bit registers. To maximize
-            # the theoretical occupancy, we need run 2048 threads on each
-            # SM. So each thread should use no more than 65536 / 2048
-            # = 32 registers. In cases where occupancy matters, and each
-            # thread uses too many registers, reduce R0_BLOCK to reduce
-            # the register usage.
-            # For kernel https://gist.github.com/shunting314/e4cccc031fe30d378b9b23c08c238cbd
-            # from PLBartForCausalLM, latency improve from
-            # 7.795ms to 4.883ms.
-            #
-            if (
-                nreg
-                <= device_prop.regs_per_multiprocessor
-                // device_prop.max_threads_per_multi_processor
-            ):
-                continue
+                # make sure rblocks are not too small
+                if conditional_product(*rblocks) <= 64:
+                    continue
 
-            nreg_per_warp = nreg * warp_size
-            nreg_per_block = nreg_per_warp * triton_config.num_warps
+                # each SM of A100 has 65536 32-bit registers. To maximize
+                # the theoretical occupancy, we need run 2048 threads on each
+                # SM. So each thread should use no more than 65536 / 2048
+                # = 32 registers. In cases where occupancy matters, and each
+                # thread uses too many registers, reduce R0_BLOCK to reduce
+                # the register usage.
+                # For kernel https://gist.github.com/shunting314/e4cccc031fe30d378b9b23c08c238cbd
+                # from PLBartForCausalLM, latency improve from
+                # 7.795ms to 4.883ms.
+                #
+                if (
+                    nreg
+                    <= device_prop.regs_per_multiprocessor
+                    // device_prop.max_threads_per_multi_processor
+                ):
+                    continue
 
-            # Previously we set max_blocks_per_sm to 'max_threads_per_multi_processor / (warp_size * num_warps)'
-            # The formula below is a tighter upper bound since we have the assumption that
-            #   nreg > device_prop.regs_per_multiprocessor // device_prop.max_threads_per_multi_processor
-            # due to the if condition above and:
-            #   regs_per_multiprocessor / nreg_per_block
-            #   = regs_per_multiprocessor / (nreg * warp_size * num_warps)
-            #   < regs_per_multiprocessor / ((regs_per_multiprocessor / max_threads_per_multi_processor) * warp_size * num_warps)
-            #   = max_threads_per_multi_processor / (warp_size * num_warps)
-            # Using a tighter upper bound can reveal more optimization opportunities.
-            max_blocks_per_sm = max(
-                device_prop.regs_per_multiprocessor // nreg_per_block, 1
-            )
+                nreg_per_warp = nreg * warp_size
+                nreg_per_block = nreg_per_warp * triton_config.num_warps
 
-            if total_block <= max_blocks_per_sm * device_prop.multi_processor_count:
-                # no need to improve occupancy
-                continue
+                # Previously we set max_blocks_per_sm to 'max_threads_per_multi_processor / (warp_size * num_warps)'
+                # The formula below is a tighter upper bound since we have the assumption that
+                #   nreg > device_prop.regs_per_multiprocessor // device_prop.max_threads_per_multi_processor
+                # due to the if condition above and:
+                #   regs_per_multiprocessor / nreg_per_block
+                #   = regs_per_multiprocessor / (nreg * warp_size * num_warps)
+                #   < regs_per_multiprocessor / ((regs_per_multiprocessor / max_threads_per_multi_processor) * warp_size * num_warps)
+                #   = max_threads_per_multi_processor / (warp_size * num_warps)
+                # Using a tighter upper bound can reveal more optimization opportunities.
+                max_blocks_per_sm = max(
+                    device_prop.regs_per_multiprocessor // nreg_per_block, 1
+                )
 
-            # Reduce the largest Rn_BLOCK by a factor of 2.
-            largest_rkwarg: str = max(
-                reduction_kwargs, key=triton_config.kwargs.__getitem__
-            )
-            new_rblock = triton_config.kwargs[largest_rkwarg] // 2
-            min_rblock = self.inductor_meta.get("min_rblock")
-            if (
-                min_rblock is not None
-                and largest_rkwarg.startswith("R0_BLOCK")
-                and new_rblock < min_rblock
-            ):
-                continue
-            new_config = copy.deepcopy(triton_config)
-            new_config.kwargs[largest_rkwarg] = new_rblock
+                if total_block <= max_blocks_per_sm * device_prop.multi_processor_count:
+                    # no need to improve occupancy
+                    continue
+
+                # Reduce the largest Rn_BLOCK by a factor of 2.
+                scaled_kwarg = max(
+                    reduction_kwargs, key=triton_config.kwargs.__getitem__
+                )
+                new_rblock = triton_config.kwargs[scaled_kwarg] // 2
+                min_rblock = self.inductor_meta.get("min_rblock")
+                if (
+                    min_rblock is not None
+                    and scaled_kwarg.startswith("R0_BLOCK")
+                    and new_rblock < min_rblock
+                ):
+                    continue
+                new_config = copy.deepcopy(triton_config)
+                new_config.kwargs[scaled_kwarg] = new_rblock
 
             if seen_config_hashes is None:
                 seen_config_hashes = OrderedSet(
@@ -1200,7 +1300,7 @@ class CachingAutotuner(KernelInterface):
             seen_config_hashes.add(new_config_hash)
             log.debug(
                 "Dynamically scale down %s from TritonConfig(%s) and get a new TritonConfig(%s)",
-                largest_rkwarg,
+                scaled_kwarg,
                 triton_config,
                 new_config,
             )
