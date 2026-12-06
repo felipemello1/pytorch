@@ -5798,12 +5798,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 buffer_name=name,
                 arg_name=var,
             )
+        # Under batch_invariant, xmask stays live on 1-element pointwise axes so
+        # XBLOCK > 1 padding lanes hold neutral values; mask constant-index stores
+        # when storing a non-scalar tile so padding lanes never race with lane 0.
         indexing = self.indexing(
             index,
             dense_indexing=True,
             block_ptr=mode is None,
             tma_compatibility_checker=tma_compatibility_checker,
-            mask_constant_index=mode == "atomic_add",
+            mask_constant_index=(
+                mode == "atomic_add"
+                or (
+                    config.batch_invariant
+                    and value.shape is not None
+                    and not all(str(x) == "1" for x in value.shape)
+                )
+            ),
         )
 
         if isinstance(indexing, IndexingOptions):
@@ -7122,6 +7132,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         indexing = self.indexing(
             index,
             block_ptr=True,
+            mask_constant_index=config.batch_invariant,
             tma_compatibility_checker=self.tma_compatibility_checker_cls(
                 kernel=self,
                 dtype=dtype,
@@ -8977,6 +8988,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 V.graph.sizevars.statically_known_equals(tree.numel, 1)
                 and not (tree.is_reduction and self.persistent_reduction)
                 and not (self.mix_order_reduction and tree.prefix == "x")
+                # batch_invariant raises the x hint, so XBLOCK can exceed a 1-element
+                # axis: keep its mask so atomic_add and masked stores stay sound.
+                and not (config.batch_invariant and not tree.is_reduction)
             ):
                 return True
 

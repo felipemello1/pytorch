@@ -153,6 +153,17 @@ def _outer_config_opt(
     x = size_hints["x"]
     num_warps = None
 
+    if inductor_meta.get("batch_invariant"):
+        # Pin a batch-size-independent tile so outer reductions keep the same
+        # R0_BLOCK and num_warps across batch sizes.
+        x_block = 1 if inductor_meta.get("no_x_dim") else 16
+        return make_config(
+            x_block,
+            min(rnumel, 32),
+            num_warps=4,
+            register_intensive=register_intensive,
+        )
+
     if x <= 1024:
         x_block = max(min(x // 128, 8), 2)
         outer_r_block = min(rnumel, 64)
@@ -227,6 +238,11 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_native_bmm_configs,
             triton_native_mm_configs,
         )
+
+        if inductor_meta.get("batch_invariant") and not inductor_meta.get("no_x_dim"):
+            size_hints = dict(size_hints)
+            if "x" in size_hints:
+                size_hints["x"] = max(size_hints["x"], 4096)
 
         reduction_hint = inductor_meta.get("reduction_hint")
         rnumel = get_total_reduction_numel(size_hints)
