@@ -505,7 +505,9 @@ class MixOrderReduction:
         """
         Check whether we can fuse two reductions with mix loop orders.
         """
-        if not config.triton.mix_order_reduction:
+        # Mix-order fusion gates on batch size (nrow thresholds below), breaking
+        # per-sample batch invariance under config.batch_invariant.
+        if not config.triton.mix_order_reduction or config.batch_invariant:
             return False
         if _has_grid_split(node1) or _has_grid_split(node2):
             return False
