@@ -44,6 +44,7 @@ from typing import (
     cast,
     Literal,
     NamedTuple,
+    NoReturn,
     NotRequired,
     Optional,
     TYPE_CHECKING,
@@ -61,6 +62,7 @@ import torch.nn
 import torch.utils._pytree as pytree
 from torch import fx, Tensor
 from torch._C._dynamo import guards
+from torch._dynamo import graph_break_hints
 from torch._dynamo.exc import ShortenTraceback, TensorifyScalarRestartAnalysis
 from torch._guards import (
     CompileContext,
@@ -73,6 +75,7 @@ from torch._guards import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
     maybe_get_fake_device,
     maybe_get_item_memo,
     maybe_set_fake_device,
@@ -1066,6 +1069,27 @@ class OutputGraph(OutputGraphCommon):
         self.attr_source_cache: dict[tuple[Source, str], AttrSource] = {}
         self._cached_replayed_side_effect_source_refs: tuple[str, ...] | None = None
 
+    # TODO(follow-up): replace this break with real support, ordering the
+    # module-object access against the replayed global delete.
+    def deleted_global_access_unsupported(self, context: str) -> NoReturn:
+        unimplemented(
+            gb_type="DELETE_GLOBAL with a module namespace access",
+            context=context,
+            explanation=(
+                "A module object or module __dict__ access in the same trace as a "
+                "global delete would race the delete, which is replayed after "
+                "the graph. Eager resume has to order them instead."
+            ),
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
+    def check_deleted_global_access(self, globals_dict: Any, name: str | None) -> None:
+        """Graph-break if this trace deleted `name` from `globals_dict`; with
+        name=None (a view of the whole dict), if it deleted any name."""
+        entry = self.side_effects.deleted_globals_by_dict.get(id(globals_dict))
+        if entry is not None and (name is None or name in entry[1]):
+            self.deleted_global_access_unsupported(f"name: {name}")
+
     def track_generator(self, gen: "LocalGeneratorObjectVariable") -> None:
         self.local_generators.append(gen)
 
@@ -1717,7 +1741,7 @@ class OutputGraph(OutputGraphCommon):
         return self
 
     @property
-    def fake_mode(self) -> torch._subclasses.FakeTensorMode:
+    def fake_mode(self) -> torch._subclasses.FakeTensorMode | CppFakeTensorMode:
         if self.tracing_context.fake_mode is None:
             raise AssertionError("tracing_context.fake_mode must not be None")
         return self.tracing_context.fake_mode
@@ -3389,9 +3413,32 @@ class OutputGraph(OutputGraphCommon):
             if specializations := old_fake_mode.shape_env.specializations:
                 specialization_guards = []
                 specialization_cache: dict[Specialization, Callable[[Any], Any]] = {}
-                sources = [a.source for a in self.graphargs]
                 for specialization in specializations:
-                    source_index = sources.index(specialization.source)
+                    # Match the graph input by symbol, not by source. When a guard merges
+                    # two sizes (`sigmoid(gate) * x`), one of them replaces the other, and
+                    # the merged size is lifted once, under either input's source.
+                    shape_env = old_fake_mode.shape_env
+                    marked_symbol = shape_env.source_to_var.get(
+                        specialization.source.name
+                    )
+                    if marked_symbol is None:
+                        # No backed symbol for this size (e.g. mark_unbacked):
+                        # nothing to dispatch on, so only the generic graph runs.
+                        continue
+                    symbol = shape_env.replace(marked_symbol)
+                    source_index = next(
+                        (
+                            i
+                            for i, arg in enumerate(self.graphargs)
+                            if isinstance(arg.example, torch.SymInt)
+                            and shape_env.replace(arg.example.node.expr) == symbol
+                        ),
+                        None,
+                    )
+                    if source_index is None:
+                        # A guard specialized the dim to a constant: nothing to dispatch
+                        # on. Guard creation reports it as a constraint violation.
+                        continue
                     check_fn_source = inspect.getsource(specialization.check_fn).strip()
                     # Required because the LABDA_GUARD API requires a root guard manager
                     unused_root_guard_manager = RootGuardManager()
