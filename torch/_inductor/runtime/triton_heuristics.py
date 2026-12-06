@@ -781,6 +781,13 @@ class CachingAutotuner(KernelInterface):
             size_hints, fn, self.inductor_meta, heuristic_type
         )
         self.configs = [cached_config] if cached_config else configs
+        if (max_xblock := self.inductor_meta.get("max_xblock")) is not None:
+            for cfg in self.configs:
+                if cfg.kwargs.get("XBLOCK", 1) > max_xblock:
+                    raise ValueError(
+                        f"Config XBLOCK={cfg.kwargs['XBLOCK']} exceeds max_xblock={max_xblock} "
+                        f"for kernel {self.inductor_meta.get('kernel_name')!r}"
+                    )
 
         self.heuristic_type = heuristic_type
         self.custom_kernel = custom_kernel
@@ -4111,6 +4118,15 @@ def cached_autotune(
         configs = _enforce_reduction_config_block_minimums(
             configs, size_hints, inductor_meta
         )
+    if (max_xblock := inductor_meta.get("max_xblock")) is not None:
+        if (
+            min_xblock := inductor_meta.get("min_xblock")
+        ) is not None and min_xblock > max_xblock:
+            raise RuntimeError(
+                f"min_xblock={min_xblock} exceeds max_xblock={max_xblock} "
+                f"for kernel {name!r}"
+            )
+        configs = _enforce_max_xblock(configs, max_xblock)
     configs = unique_configs(configs)
     shared = {
         "filename": filename,
@@ -4139,6 +4155,13 @@ def cached_autotune(
         if pinned is None:
             return unpinned()(fn)
         config = config_from_dict(pinned)
+        if (
+            max_xblock := inductor_meta.get("max_xblock")
+        ) is not None and config.kwargs.get("XBLOCK", 1) > max_xblock:
+            raise ValueError(
+                f"Pinned XBLOCK={config.kwargs['XBLOCK']} exceeds max_xblock={max_xblock} "
+                f"for kernel {name!r}"
+            )
         meta = {k: v for k, v in inductor_meta.items() if k not in _RETUNING_META}
         # A copy of triton_meta, which _cached_autotune pops from and the fallback reuses.
         kernel = _cached_autotune(
@@ -4398,6 +4421,26 @@ def _enforce_native_matmul_config_min_xblock(
         adjusted_configs.append(cfg)
 
     return unique_configs(adjusted_configs)
+
+
+def _enforce_max_xblock(configs: list[Config], max_xblock: int) -> list[Config]:
+    """Ensure every config respects the kernel's per-kernel XBLOCK cap.
+
+    When TritonKernel drops xmask because xnumel is a multiple of max_xblock
+    (a power of 2 < TRITON_MAX_BLOCK["X"]), every launched config must have
+    XBLOCK <= max_xblock.
+    """
+    valid = [cfg for cfg in configs if cfg.kwargs.get("XBLOCK", 1) <= max_xblock]
+    if len(valid) == len(configs):
+        return configs
+    if valid:
+        return valid
+    clamped: list[Config] = []
+    for cfg in configs:
+        new_cfg = copy.deepcopy(cfg)
+        new_cfg.kwargs["XBLOCK"] = max_xblock
+        clamped.append(new_cfg)
+    return clamped
 
 
 def _enforce_reduction_config_block_minimums(

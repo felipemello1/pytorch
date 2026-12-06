@@ -8248,6 +8248,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["tiling_scores"] = self.tiling_scores
         if self.min_xblock is not None:
             out["min_xblock"] = self.min_xblock
+        if (max_xblock := self._max_xblock) is not None:
+            if self.min_xblock is not None and self.min_xblock > max_xblock:
+                raise RuntimeError(
+                    f"min_xblock={self.min_xblock} exceeds max_xblock={max_xblock}"
+                )
+            out["max_xblock"] = max_xblock
         if self.min_rblock is not None:
             out["min_rblock"] = self.min_rblock
         if self.cooperative_reduction:
@@ -8950,10 +8956,64 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and not V.graph.sizevars.statically_known_leq(entry.numel, get_max_y_grid())
         )
 
+    @functools.cached_property
+    def _max_xblock(self) -> int | None:
+        """Per-kernel XBLOCK cap (< TRITON_MAX_BLOCK["X"]) enabling constant xmask on CUDA.
+
+        Computed and frozen during TritonKernel.__init__ (when codegen_range_tree calls
+        _has_constant_mask). Floors match CUDA default heuristic ceilings:
+          - 1D/3D pointwise (pointwise.py): 1024; 2D pointwise (y_hint=2 growth): 2048
+          - looped/cooperative reductions (reduction.py): 512
+          - persistent reductions (ReductionHeuristic.get_persistent_configs): 128 when rnumel >= 4 else 512
+        """
+        if (
+            self.fixed_config
+            or self.is_combo_kernel
+            or self.is_native_matmul
+            or self.no_x_dim
+            or self.override_tensor_descriptor
+            or self.mix_order_reduction
+            or not self.optimize_mask
+        ):
+            return None
+        device = V.graph.current_device
+        if device is None or device.type != "cuda" or torch.version.hip is not None:
+            return None
+        xtree = next((t for t in self.range_trees if t.prefix == "x"), None)
+        if xtree is None or not xtree.supports_constant_mask():
+            return None
+        sizevars = V.graph.sizevars
+        global_max = get_max_block("x", TRITON_MAX_BLOCK)
+        if sizevars.statically_known_multiple_of(xtree.numel, global_max):
+            return None
+        if self.features.is_reduction():
+            if self.add_persistent_rblock:
+                return None
+            if self.persistent_reduction:
+                rnumel = sympy.Integer(1)
+                for tree in self.range_trees:
+                    if tree.is_reduction:
+                        rnumel *= tree.numel
+                min_cap = 128 if sizevars.statically_known_geq(rnumel, 4) else 512
+            else:
+                min_cap = 512
+        else:
+            has_y = any(t.prefix == "y" for t in self.range_trees)
+            min_cap = 2048 if has_y else 1024
+
+        cap = global_max // 2
+        while cap >= min_cap:
+            if sizevars.statically_known_multiple_of(xtree.numel, cap):
+                return cap
+            cap //= 2
+        return None
+
     def max_block(self, prefix: str) -> int:
         block = f"{prefix.upper()}BLOCK"
         if self.fixed_config and block in self.fixed_config:
             return self.fixed_config[block]
+        if prefix == "x" and (max_xblock := self._max_xblock) is not None:
+            return max_xblock
         return get_max_block(prefix, TRITON_MAX_BLOCK)
 
     def _has_constant_mask(self, tree: IterationRangesRoot) -> bool:
