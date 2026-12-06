@@ -20,6 +20,7 @@ import torch
 from torch._dynamo.testing import rand_strided
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.utils import clone_preserve_strides
+from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -32,6 +33,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_GPU_AND_TRITON,
     requires_gpu_with_enough_memory,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 try:
@@ -64,6 +66,7 @@ from torch._inductor.runtime.tiling import block_to_prefix, get_max_block
 from torch._inductor.runtime.triton_helpers import math as tl_math
 from torch._inductor.runtime.triton_heuristics import (
     _check_max_grid_x,
+    _could_dynamic_scale_rblock,
     _enforce_native_matmul_config_min_xblock,
     _enforce_reduction_config_block_minimums,
     _find_names,
@@ -3584,6 +3587,336 @@ class TestMakeLaunchersMemory(TestCase):
             gc.enable()
 
         self.assertEqual(len(fake_self.launchers), 1)
+
+
+class TestDynamicScalePersistentWarps(TestCase):
+    """Tests for dynamic num_warps scaling on register-limited 1-warp XBLOCK==1 persistent reductions."""
+
+    @staticmethod
+    def _cuda_device_props(
+        cc=103, major=10, multi_processor_count=152, max_threads=2048
+    ):
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=multi_processor_count,
+            cc=cc,
+            major=major,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=max_threads,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+    def test_persistent_warp_eligibility(self):
+        props = self._cuda_device_props()
+        hip_props = DeviceProperties(
+            type="hip",
+            index=0,
+            multi_processor_count=304,
+            cc="gfx942",
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            warp_size=64,
+        )
+        base_hints = {"x": 16384, "r0_": 1024}
+        cfg_1w_xb1 = [triton.Config({"XBLOCK": 1}, num_warps=1, num_stages=1)]
+        cfg_1w_xb2 = [triton.Config({"XBLOCK": 2}, num_warps=1, num_stages=1)]
+        cfg_4w_xb1 = [triton.Config({"XBLOCK": 1}, num_warps=4, num_stages=1)]
+        self.assertTrue(
+            _could_dynamic_scale_rblock(
+                size_hints=base_hints,
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_prop=props,
+                inductor_meta={"dynamic_scale_rblock": True},
+                configs=cfg_1w_xb1,
+            )
+        )
+        for name, hints, meta, dev, cfgs in (
+            ("configs_none_excluded", base_hints, {}, props, None),
+            ("xblock_gt_1_skips_cache", base_hints, {}, props, cfg_1w_xb2),
+            ("multi_warp_skips_cache", base_hints, {}, props, cfg_4w_xb1),
+            ("deterministic", base_hints, {"deterministic": True}, props, cfg_1w_xb1),
+            (
+                "disabled",
+                base_hints,
+                {"dynamic_scale_rblock": False},
+                props,
+                cfg_1w_xb1,
+            ),
+            ("rsplit", base_hints, {"RSPLIT_SIZE": 16}, props, cfg_1w_xb1),
+            ("no_x_dim", base_hints, {"no_x_dim": True}, props, cfg_1w_xb1),
+            (
+                "combo_shared_block",
+                base_hints,
+                {"combo_grid_meta": {"num_kernels": 2}},
+                props,
+                cfg_1w_xb1,
+            ),
+            ("2d_tiled_y", {"x": 1024, "y": 64, "r0_": 1024}, {}, props, cfg_1w_xb1),
+            ("none_hints", None, {}, props, cfg_1w_xb1),
+            ("hip_excluded", base_hints, {}, hip_props, cfg_1w_xb1),
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(
+                    _could_dynamic_scale_rblock(
+                        size_hints=hints,
+                        heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                        device_prop=dev,
+                        inductor_meta=meta,
+                        configs=cfgs,
+                    )
+                )
+
+        with self.subTest(case="warm_start_configs_none_uses_compile_results"):
+            cfg_8w = triton.Config({"XBLOCK": 8}, num_warps=8, num_stages=1)
+            fake_tuner = types.SimpleNamespace(
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_props=props,
+                size_hints=base_hints,
+                inductor_meta={"dynamic_scale_rblock": True},
+                configs=None,
+                compile_results=[types.SimpleNamespace(config=cfg_8w)],
+            )
+            self.assertFalse(CachingAutotuner._could_rblock_scale.func(fake_tuner))
+            fake_tuner_xb2 = types.SimpleNamespace(
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_props=props,
+                size_hints=base_hints,
+                inductor_meta={"dynamic_scale_rblock": True},
+                configs=None,
+                compile_results=[types.SimpleNamespace(config=cfg_1w_xb2[0])],
+            )
+            self.assertFalse(CachingAutotuner._could_rblock_scale.func(fake_tuner_xb2))
+            fake_tuner_1w = types.SimpleNamespace(
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_props=props,
+                size_hints=base_hints,
+                inductor_meta={"dynamic_scale_rblock": True},
+                configs=None,
+                compile_results=[types.SimpleNamespace(config=cfg_1w_xb1[0])],
+            )
+            self.assertTrue(CachingAutotuner._could_rblock_scale.func(fake_tuner_1w))
+
+    def test_persistent_warp_scale_candidates(self):
+        props = self._cuda_device_props()
+        sm86_props = self._cuda_device_props(
+            cc=86, major=8, multi_processor_count=80, max_threads=1536
+        )
+        sm89_props = self._cuda_device_props(
+            cc=89, major=8, multi_processor_count=58, max_threads=1536
+        )
+        sm101_props = self._cuda_device_props(
+            cc=101, major=10, multi_processor_count=64, max_threads=1536
+        )
+
+        def run_case(
+            xnumel,
+            xblock,
+            num_warps,
+            n_regs,
+            n_spills=0,
+            device_props=props,
+            extra_results=(),
+        ):
+            cfg = triton.Config({"XBLOCK": xblock}, num_warps=num_warps, num_stages=1)
+            kernel = types.SimpleNamespace(n_regs=n_regs, n_spills=n_spills)
+            result = types.SimpleNamespace(config=cfg, kernel=kernel)
+            fake_self = types.SimpleNamespace(
+                heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+                device_props=device_props,
+                size_hints={"x": xnumel, "r0_": 1024},
+                inductor_meta={},
+                compile_results=[result, *extra_results],
+                _ensure_kernel_loaded=lambda: None,
+            )
+            fake_self._iter_persistent_warp_scale_candidates = types.MethodType(
+                CachingAutotuner._iter_persistent_warp_scale_candidates, fake_self
+            )
+            return [
+                c.num_warps
+                for c in CachingAutotuner._iter_rblock_scale_candidates(fake_self)
+            ]
+
+        existing_4w = types.SimpleNamespace(
+            config=triton.Config({"XBLOCK": 1}, num_warps=4, num_stages=1),
+            kernel=types.SimpleNamespace(n_regs=48, n_spills=0),
+        )
+        for name, kwargs, expected in (
+            (
+                "at_2x_reg_limit_128_skips",
+                {"xnumel": 16384, "xblock": 1, "num_warps": 1, "n_regs": 128},
+                [],
+            ),
+            (
+                "above_2x_reg_limit_129_scales_to_4",
+                {"xnumel": 16384, "xblock": 1, "num_warps": 1, "n_regs": 129},
+                [4],
+            ),
+            (
+                "mild_spills_scales_to_4",
+                {
+                    "xnumel": 64,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 168,
+                    "n_spills": 2,
+                },
+                [4],
+            ),
+            (
+                "heavy_spills_above_threshold_scales_to_8",
+                {
+                    "xnumel": 64,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 255,
+                    "n_spills": 68,
+                },
+                [8],
+            ),
+            (
+                "dedupes_existing_target_config",
+                {
+                    "xnumel": 16384,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 195,
+                    "extra_results": (existing_4w,),
+                },
+                [],
+            ),
+            (
+                "low_grid_no_spills_skips",
+                {"xnumel": 128, "xblock": 1, "num_warps": 1, "n_regs": 240},
+                [],
+            ),
+            (
+                "sm86_cap16_200_regs_skips",
+                {
+                    "xnumel": 16384,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 200,
+                    "device_props": sm86_props,
+                },
+                [],
+            ),
+            (
+                "sm89_cap24_170_regs_skips",
+                {
+                    "xnumel": 16384,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 170,
+                    "device_props": sm89_props,
+                },
+                [],
+            ),
+            (
+                "sm89_cap24_171_regs_scales_to_4",
+                {
+                    "xnumel": 16384,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 171,
+                    "device_props": sm89_props,
+                },
+                [4],
+            ),
+            (
+                "sm101_cap24_160_regs_skips",
+                {
+                    "xnumel": 16384,
+                    "xblock": 1,
+                    "num_warps": 1,
+                    "n_regs": 160,
+                    "device_props": sm101_props,
+                },
+                [],
+            ),
+            (
+                "xblock_gt_1_skips",
+                {"xnumel": 16384, "xblock": 2, "num_warps": 1, "n_regs": 240},
+                [],
+            ),
+            (
+                "multi_warp_skips",
+                {"xnumel": 16384, "xblock": 1, "num_warps": 2, "n_regs": 240},
+                [],
+            ),
+            (
+                "zero_regs_skips",
+                {"xnumel": 16384, "xblock": 1, "num_warps": 1, "n_regs": 0},
+                [],
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(run_case(**kwargs), expected)
+
+    @requires_cuda_and_triton
+    @skipIfRocm
+    @unittest.skipIf(not SM80OrLater, "requires CUDA SM80+")
+    def test_persistent_warp_scaling_end_to_end(self):
+        def heavy_layernorm(x, residual, w, b):
+            s = x.float() + residual.float()
+            var, mean = torch.var_mean(s, dim=-1, correction=0, keepdim=True)
+            rstd = torch.rsqrt(var + 1e-5)
+            y = ((s - mean) * rstd * w.float() + b.float()).to(x.dtype)
+            return y, s.to(x.dtype), mean, rstd
+
+        x = torch.randn(16384, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        r = torch.randn(16384, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        orig_iter = CachingAutotuner._iter_rblock_scale_candidates
+        scaled_warps: list[int] = []
+        chosen_warps: list[int] = []
+        orig_bench_one = CachingAutotuner.bench
+
+        def spy_iter(autotuner):
+            if autotuner.heuristic_type != HeuristicType.PERSISTENT_REDUCTION:
+                yield from orig_iter(autotuner)
+                return
+            # Register-bound, single-SM profile so candidate generation does not
+            # depend on the runner GPU model or exact ptxas register count.
+            real_props = autotuner.device_props
+            autotuner.device_props = real_props._replace(
+                multi_processor_count=1,
+                regs_per_multiprocessor=32 * 32 * 8,
+            )
+            try:
+                candidates = list(orig_iter(autotuner))
+            finally:
+                autotuner.device_props = real_props
+            scaled_warps.extend(c.num_warps for c in candidates)
+            yield from candidates
+
+        def force_scaled_winner(autotuner, launcher, *args, **kwargs):
+            t = orig_bench_one(autotuner, launcher, *args, **kwargs)
+            if autotuner.heuristic_type == HeuristicType.PERSISTENT_REDUCTION:
+                # Favor the higher-num_warps launcher so autotune_to_one_config
+                # keeps it open and assertEqual validates its real output.
+                if launcher.config.num_warps > 1:
+                    chosen_warps.append(launcher.config.num_warps)
+                    return 0.001
+                return 1.0
+            return t
+
+        with (
+            fresh_cache(),
+            config.patch({"dynamic_scale_rblock": True, "deterministic": False}),
+            patch.object(CachingAutotuner, "_iter_rblock_scale_candidates", spy_iter),
+            patch.object(CachingAutotuner, "bench", force_scaled_winner),
+        ):
+            torch._dynamo.reset()
+            out = torch.compile(heavy_layernorm)(x, r, w, b)
+        ref = heavy_layernorm(x, r, w, b)
+        for o, t in zip(out, ref):
+            self.assertEqual(o, t)
+        self.assertTrue(any(nw > 1 for nw in scaled_warps), scaled_warps)
+        self.assertTrue(any(nw > 1 for nw in chosen_warps), chosen_warps)
 
 
 if __name__ == "__main__":
