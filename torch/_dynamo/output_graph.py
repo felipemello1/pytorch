@@ -3535,20 +3535,26 @@ class OutputGraph(OutputGraphCommon):
                                 read_size,
                             ),
                             specialization,
+                            read_size,
                         )
                     )
 
                 @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
                 def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
-                    for check_fn, specialization in specialization_guards:
+                    for check_fn, specialization, read_size in specialization_guards:
                         if check_fn(args):
                             if specialization in specialization_cache:
                                 return specialization_cache[specialization](
                                     *args, **kwargs
                                 )
 
+                            # Hint with the size that selected the specialization, so a
+                            # range like `s > N` is not compiled and tuned for the generic
+                            # graph's size.
                             with self.shape_env.patch_source_specialization(
-                                specialization.source, specialization.check_fn
+                                specialization.source,
+                                specialization.check_fn,
+                                hint=read_size(args),
                             ):
                                 # Modify gm so AOTAutogradCache key changes per specialization
                                 gm.meta["specialization"] = specialization
