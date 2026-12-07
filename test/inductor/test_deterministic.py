@@ -332,6 +332,19 @@ class DeterministicTest(TestCase):
         self.assertGreaterEqual(codes[0].count("def triton_"), 2)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True)
+    @torch.fx.experimental._config.patch(backed_size_oblivious=True)
+    def test_batch_invariant_reduction_on_guarded_one_row(self):
+        # Lowering unsqueeze on a transposed T=1 input adds the guard T == 1, so the
+        # sum's store index x0 folds to 0 while batch_invariant runs XBLOCK > 1.
+        def fn(x):
+            return x.unsqueeze(-1).sum(1)
+
+        x = torch.randn(8, 1, device=GPU_TYPE).t()
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, dynamic=True)(x), fn(x))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     def test_cumsum_deterministic(self):
         from torch._inductor.utils import run_and_get_code
 

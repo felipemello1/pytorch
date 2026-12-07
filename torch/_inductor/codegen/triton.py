@@ -5774,6 +5774,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and not graph.get_dtype(name).is_floating_point
         )
 
+    @staticmethod
+    def _is_constant_store_index(index: sympy.Expr, indexing: IndexingOptions) -> bool:
+        """Whether a store writes one address, so its pointer needs the value's shape.
+
+        Under batch_invariant, a 1-element x axis can run XBLOCK > 1 lanes, and
+        `prepare_indexing` folds that axis's index to a constant:
+
+            index x0, numels {"x": s0}, guard Eq(s0, 1)  ->  indexing.index 0  ->  True
+
+        Outside batch_invariant such an axis runs XBLOCK = 1, where the raw index is
+        enough: a [1, 1] pointer matches the [1, 1] value.
+        """
+        if config.batch_invariant:
+            return is_sympy_integer_like(indexing.index)
+        return is_sympy_integer_like(index)
+
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
@@ -5847,7 +5863,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             # With broadcast:
             # tl.store(out_ptr0 + (tl.full([1, 1], 0, tl.int32).broadcast_to((XBLOCK,1)), tmp4, xmask)
             indexing_str = indexing.index_str
-            if is_sympy_integer_like(index):
+            if self._is_constant_store_index(index, indexing):
                 if self.is_combo_kernel:
                     # In combo kernels, broadcast pointer to match mask shape
                     indexing_str += f".broadcast_to({self.dense_size_str()})"
@@ -5864,7 +5880,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.atomic_add_found = True
             indexing_str = indexing.index_str
             if (
-                is_sympy_integer_like(index)
+                self._is_constant_store_index(index, indexing)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
@@ -7172,7 +7188,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
             indexing_str = indexing.index_str
             if (
-                is_sympy_integer_like(index)
+                self._is_constant_store_index(index, indexing)
                 and value.shape is not None
                 and not all(str(x) == "1" for x in value.shape)
             ):
