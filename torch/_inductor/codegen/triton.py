@@ -7770,10 +7770,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         )
                     self.body.writeline(f"{name} = {updated}")
 
-            for idx in range(len(self.saved_partial_accumulate)):
-                self.body.writeline(
-                    f"tl.store(ws_ptr + (tl.program_id(0) + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
-                )
+            # Like iteration_ranges_get_pid: an int32 pid * r0_numel can pass 2**31.
+            pid = "tl.program_id(0)"
+            if self.index_dtype != "tl.int32":
+                pid = f"{pid}.to({self.index_dtype})"
+            for idx, partial_accum in enumerate(self.saved_partial_accumulate):
+                if self.mix_order_partials_to_first_stage:
+                    out_ptr = self.args.output(partial_accum.buffer_name)
+                    self.body.writeline(
+                        f"tl.store({out_ptr} + {pid} * r0_numel + r0_index, accum{idx}, r0_mask)"
+                    )
+                else:
+                    self.body.writeline(
+                        f"tl.store(ws_ptr + ({pid} + {idx} * tl.num_programs(0)) * r0_numel + r0_index, accum{idx}, r0_mask)"
+                    )
 
         elif self.inside_reduction and len(loop_trees) > 0:
             # Write the loop headers.
@@ -8029,7 +8039,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self, result: IndentedBuffer, call_args: list[str], signature: list[Any]
     ) -> None:
         """Hook to emit code the benchmark times along with the kernel launch."""
-        if self.mix_order_benchmark_rename is None:
+        # TODO: also time the second-stage kernels that sum partials stored to their
+        # first-stage buffers. Untimed, smaller split sizes look cheaper than they are,
+        # which can bias the split-size autotuning toward them. Timing them means
+        # compiling a second stage per candidate split size: a follow-up PR.
+        if (
+            self.mix_order_benchmark_rename is None
+            or self.mix_order_partials_to_first_stage
+        ):
             return
         # Also time the wrapper's finish of the mix-order partials.
         idx = next(
