@@ -34,6 +34,7 @@ from torch._prims_common import (
     is_boolean_dtype,
     is_expandable_to,
     is_integer_dtype,
+    make_channels_last_strides_for,
     make_contiguous_strides_for,
 )
 from torch.fx.experimental.symbolic_shapes import (
@@ -384,6 +385,323 @@ def respecialize_current_device_nodes(graph: torch.fx.Graph) -> None:
         graph.erase_node(node)
 
 
+def _resolve_reshape_shape(shape: Sequence[Any]) -> list[int] | None:
+    """Convert a shape sequence to concrete ints, using at most one -1 for a symbolic dim."""
+    out: list[int] = []
+    has_sym = False
+    for dim in shape:
+        if type(dim) is int:
+            if dim <= 0:
+                return None
+            out.append(dim)
+        elif not has_sym:
+            has_sym = True
+            out.append(-1)
+        else:
+            return None
+    return out
+
+
+def _cat_output_memory_format(val: torch.Tensor) -> torch.memory_format | None:
+    """Return the memory format whose exact strides match ``val.stride()``, or None.
+
+    Checks channels_last formats before contiguous_format using symbolic stride
+    equality so size-1 spatial dims (e.g. ``(8, 4, 1, 1)`` or ``(8, 1, 6, 4)``)
+    preserve their exact strides and unbacked SymInts never trigger guards.
+    """
+    if val.layout != torch.strided:
+        return None
+    shape = val.shape
+    actual_stride = val.stride()
+    candidates: list[tuple[torch.memory_format, tuple[Any, ...]]] = []
+    if val.ndim == 5:
+        candidates.append(
+            (torch.channels_last_3d, make_channels_last_strides_for(shape))
+        )
+    elif val.ndim == 4:
+        candidates.append((torch.channels_last, make_channels_last_strides_for(shape)))
+    candidates.append((torch.contiguous_format, make_contiguous_strides_for(shape)))
+    for mem_fmt, expected_stride in candidates:
+        if statically_known_true(sym_eq(expected_stride, actual_stride)):
+            return mem_fmt
+    return None
+
+
+def _extract_uniform_slices(
+    cat_inputs: Sequence[Any], ndim: int, cat_dtype: torch.dtype
+) -> tuple[torch.fx.Node, int, int, int, list[torch.fx.Node]] | None:
+    """Match cat over k >= 2 contiguous equal-width slices of one source tensor.
+
+    Supports both decomposed ``aten.slice.Tensor`` chains and
+    ``getitem(aten.split.Tensor / aten.split_with_sizes, i)`` chains.
+    Returns ``(src, split_dim, start_0, chunk_size, intermediate_nodes)`` or None.
+    """
+    if len(cat_inputs) < 2 or not all(isinstance(n, torch.fx.Node) for n in cat_inputs):
+        return None
+
+    first = cat_inputs[0]
+    starts: list[int] = []
+    chunk_size: int | None = None
+    intermediates: list[torch.fx.Node] = list(cat_inputs)
+
+    if first.target is aten.slice.Tensor:
+        src = get_arg_value(first, 0, "self")
+        raw_dim = get_arg_value(first, 1, "dim")
+        if not isinstance(src, torch.fx.Node) or type(raw_dim) is not int:
+            return None
+        src_val = src.meta.get("val")
+        if (
+            not isinstance(src_val, torch.Tensor)
+            or src_val.ndim != ndim
+            or src_val.dtype != cat_dtype
+            or not (-ndim <= raw_dim < ndim)
+        ):
+            return None
+        split_dim = canonicalize_dim(ndim, raw_dim)
+        src_len = src_val.shape[split_dim]
+        allowed_slice_kwargs = ("self", "dim", "start", "end", "step")
+
+        for inp in cat_inputs:
+            if inp.target is not aten.slice.Tensor:
+                return None
+            if any(k not in allowed_slice_kwargs for k in inp.kwargs):
+                return None
+            inp_src = get_arg_value(inp, 0, "self")
+            inp_dim = get_arg_value(inp, 1, "dim")
+            step = get_arg_value(inp, 4, "step")
+            if step is None:
+                step = 1
+            if (
+                inp_src is not src
+                or type(step) is not int
+                or step != 1
+                or type(inp_dim) is not int
+                or not (-ndim <= inp_dim < ndim)
+                or canonicalize_dim(ndim, inp_dim) != split_dim
+            ):
+                return None
+            start_arg = get_arg_value(inp, 2, "start")
+            end_arg = get_arg_value(inp, 3, "end")
+            if start_arg is None:
+                start_arg = 0
+            if type(start_arg) is not int or start_arg < 0:
+                return None
+            if end_arg is None or (type(end_arg) is int and end_arg >= 2**63 - 1):
+                if type(src_len) is not int:
+                    return None
+                end_val = src_len
+            elif type(end_arg) is int and end_arg >= 0:
+                end_val = end_arg
+            else:
+                return None
+            chunk = end_val - start_arg
+            if chunk <= 0 or not statically_known_true(end_val <= src_len):
+                return None
+            if chunk_size is None:
+                chunk_size = chunk
+            elif chunk != chunk_size:
+                return None
+            starts.append(start_arg)
+    elif first.target is operator.getitem and len(first.args) == 2:
+        split_node = first.args[0]
+        if not isinstance(split_node, torch.fx.Node):
+            return None
+        if split_node.target not in (
+            aten.split.Tensor,
+            aten.split_with_sizes.default,
+        ):
+            return None
+        src = get_arg_value(split_node, 0, "self")
+        if not isinstance(src, torch.fx.Node):
+            return None
+        src_val = src.meta.get("val")
+        if (
+            not isinstance(src_val, torch.Tensor)
+            or src_val.ndim != ndim
+            or src_val.dtype != cat_dtype
+        ):
+            return None
+        raw_dim = get_arg_value(split_node, 2, "dim")
+        if raw_dim is None:
+            raw_dim = 0
+        if type(raw_dim) is not int or not (-ndim <= raw_dim < ndim):
+            return None
+        split_dim = canonicalize_dim(ndim, raw_dim)
+
+        if split_node.target is aten.split.Tensor:
+            sec = get_arg_value(split_node, 1, "split_size")
+            if type(sec) is not int or sec <= 0:
+                return None
+            chunk_size = sec
+            for inp in cat_inputs:
+                if (
+                    inp.target is not operator.getitem
+                    or len(inp.args) != 2
+                    or inp.args[0] is not split_node
+                ):
+                    return None
+                idx = inp.args[1]
+                inp_val = inp.meta.get("val")
+                if (
+                    type(idx) is not int
+                    or idx < 0
+                    or not isinstance(inp_val, torch.Tensor)
+                    or not statically_known_true(inp_val.shape[split_dim] == chunk_size)
+                ):
+                    return None
+                starts.append(idx * chunk_size)
+        else:
+            sizes = get_arg_value(split_node, 1, "split_sizes")
+            if not isinstance(sizes, (list, tuple)) or not all(
+                type(sz) is int and sz > 0 for sz in sizes
+            ):
+                return None
+            offsets = [0]
+            for sz in sizes:
+                offsets.append(offsets[-1] + sz)
+            for inp in cat_inputs:
+                if (
+                    inp.target is not operator.getitem
+                    or len(inp.args) != 2
+                    or inp.args[0] is not split_node
+                ):
+                    return None
+                idx = inp.args[1]
+                if type(idx) is not int or idx < 0 or idx >= len(sizes):
+                    return None
+                chunk = sizes[idx]
+                if chunk_size is None:
+                    chunk_size = chunk
+                elif chunk != chunk_size:
+                    return None
+                starts.append(offsets[idx])
+        intermediates.append(split_node)
+    else:
+        return None
+
+    if chunk_size is None:
+        return None
+    start_0 = starts[0]
+    for i, start_val in enumerate(starts):
+        if start_val != start_0 + i * chunk_size:
+            return None
+    return src, split_dim, start_0, chunk_size, intermediates
+
+
+def simplify_uniform_split_cat_pass(graph: torch.fx.Graph) -> None:
+    """Rewrite cat over k contiguous equal-width slices of one tensor into
+    unflatten + permute + reshape + clone (or slice + clone when split_dim == cat_dim),
+    avoiding O(k) split/cat kernels."""
+    for node in list(graph.nodes):
+        if node.target is not aten.cat.default:
+            continue
+        cat_inputs = get_arg_value(node, 0, "tensors")
+        if not isinstance(cat_inputs, (list, tuple)):
+            continue
+        cat_val = node.meta.get("val")
+        if not isinstance(cat_val, torch.Tensor) or cat_val.ndim < 2:
+            # 1-D tensors have only one dim; same-dim 1-D slices already fuse
+            # cheaply without cross-dim unflatten/permute.
+            continue
+        mem_fmt = _cat_output_memory_format(cat_val)
+        if mem_fmt is None:
+            continue
+        raw_cat_dim = get_arg_value(node, 1, "dim")
+        if raw_cat_dim is None:
+            raw_cat_dim = 0
+        ndim = cat_val.ndim
+        if type(raw_cat_dim) is not int or not (-ndim <= raw_cat_dim < ndim):
+            continue
+        cat_dim = canonicalize_dim(ndim, raw_cat_dim)
+
+        matched = _extract_uniform_slices(cat_inputs, ndim, cat_val.dtype)
+        if matched is None:
+            continue
+        src, split_dim, start_0, chunk_size, intermediates = matched
+        num_chunks = len(cat_inputs)
+        total = num_chunks * chunk_size
+        src_val = src.meta["val"]
+
+        unflat_shape: list[int] | None = None
+        out_shape: list[int] | None = None
+        if split_dim != cat_dim:
+            unflat_raw = [
+                *src_val.shape[:split_dim],
+                num_chunks,
+                chunk_size,
+                *src_val.shape[split_dim + 1 :],
+            ]
+            unflat_shape = _resolve_reshape_shape(unflat_raw)
+            out_shape = _resolve_reshape_shape(cat_val.shape)
+            if unflat_shape is None or out_shape is None:
+                continue
+
+        full_range = start_0 == 0 and statically_known_true(
+            src_val.shape[split_dim] == total
+        )
+        sub_val = (
+            src_val
+            if full_range
+            else aten.slice.Tensor(src_val, split_dim, start_0, start_0 + total)
+        )
+        if split_dim == cat_dim or unflat_shape is None or out_shape is None:
+            unflat_val = None
+            permuted_val = None
+            reshaped_val = None
+            perm = None
+            clone_in_val = sub_val
+        else:
+            unflat_val = aten.reshape.default(sub_val, unflat_shape)
+            axes = [i for i in range(ndim + 1) if i != split_dim]
+            perm = axes[:cat_dim] + [split_dim] + axes[cat_dim:]
+            permuted_val = aten.permute.default(unflat_val, perm)
+            reshaped_val = aten.reshape.default(permuted_val, out_shape)
+            clone_in_val = reshaped_val
+        res_val = aten.clone.default(clone_in_val, memory_format=mem_fmt)
+
+        with graph.inserting_before(node):
+            if full_range:
+                sub = src
+            else:
+                sub = graph.call_function(
+                    aten.slice.Tensor, (src, split_dim, start_0, start_0 + total)
+                )
+                sub.meta["val"] = sub_val
+
+            if (
+                split_dim == cat_dim
+                or perm is None
+                or unflat_shape is None
+                or out_shape is None
+            ):
+                clone_in = sub
+            else:
+                unflat = graph.call_function(aten.reshape.default, (sub, unflat_shape))
+                unflat.meta["val"] = unflat_val
+
+                permuted = graph.call_function(aten.permute.default, (unflat, perm))
+                permuted.meta["val"] = permuted_val
+
+                reshaped = graph.call_function(
+                    aten.reshape.default, (permuted, out_shape)
+                )
+                reshaped.meta["val"] = reshaped_val
+                clone_in = reshaped
+
+            res = graph.call_function(
+                aten.clone.default, (clone_in,), {"memory_format": mem_fmt}
+            )
+            res.meta.update(node.meta)
+            res.meta["val"] = res_val
+
+        node.replace_all_uses_with(res)
+        graph.erase_node(node)
+        for inter in intermediates:
+            if not inter.users:
+                graph.erase_node(inter)
+        counters["inductor"]["simplify_uniform_split_cat"] += 1
+
+
 def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     """
     Passes that run on after grad.  This is called once on the forwards
@@ -533,6 +851,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     GraphTransformObserver(gm, "move_constructors_to_cuda").apply_graph_pass(
         move_constructors_to_gpu
     )
+
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "simplify_uniform_split_cat").apply_graph_pass(
+            simplify_uniform_split_cat_pass
+        )
 
     fake_tensor_updater.incremental_update()
 
