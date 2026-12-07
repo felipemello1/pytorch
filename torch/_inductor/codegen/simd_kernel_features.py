@@ -329,6 +329,13 @@ class SIMDKernelFeatures:
             else:
                 reduction_hint_val = ReductionHint.DEFAULT
 
+            # Under batch_invariant, return the reduction nodes' hint. The checks below
+            # read the whole kernel, which differs between graphs of one function: a grad
+            # graph stores values saved for backward, and a 1-row graph has no x tiling score.
+            # TODO: also isolate other whole-kernel inputs (num_load, add_persistent_rblock).
+            if config.batch_invariant:
+                return reduction_hint_val
+
             if (
                 reduction_hint_val == ReductionHint.INNER
                 and self.has_non_contiguous_pw_in_reduction_kernel()

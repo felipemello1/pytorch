@@ -218,6 +218,41 @@ class DeterministicTest(TestCase):
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_saved_tensors_keep_reduction_config(self):
+        # The grad graph also stores values saved for backward from the kernel of the
+        # 8-element sum. They must not change its reduction_hint or launch config.
+        import re
+
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(x, idx):
+            picked = torch.softmax(x, dim=-1).gather(-1, idx)
+            return picked / picked.sum(dim=-1, keepdim=True)
+
+        torch.manual_seed(0)
+        x = torch.randn(16384, 128, device=GPU_TYPE)
+        idx = torch.rand(16384, 128, device=GPU_TYPE).argsort(dim=-1)[:, :8]
+        compiled = torch.compile(fn)
+        with torch.no_grad():
+            no_grad_out, no_grad_code = run_and_get_code(compiled, x, idx)
+        torch._dynamo.reset()
+        grad_out, grad_code = run_and_get_code(
+            compiled, x.clone().requires_grad_(), idx
+        )
+        self.assertEqual(
+            grad_out.detach().view(torch.int32), no_grad_out.view(torch.int32)
+        )
+        grad_hints = re.findall(
+            r"reduction_hint=ReductionHint\.\w+", " ".join(grad_code)
+        )
+        no_grad_hints = re.findall(
+            r"reduction_hint=ReductionHint\.\w+", " ".join(no_grad_code)
+        )
+        self.assertTrue(grad_hints)
+        self.assertEqual(grad_hints, no_grad_hints)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
     def test_non_persistent_reduction_batch_invariance(self):
         """Inner, outer, dynamic-batch, and cooperative-enabled reductions stay bitwise identical across batch sizes."""
 
