@@ -8221,6 +8221,33 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         if self.mix_order_reduction:
             out["RSPLIT_SIZE"] = self.rsplit_size
+
+        # 1D copies of 16-bit data (cat, clone, casts): see PointwiseHeuristic._configs_1d.
+        if (
+            self._get_heuristic() == "pointwise"
+            and len(get_pointwise_prefixes(self.numels)) == 1
+            and not self.atomic_add_found
+            and not self.min_elem_per_thread
+            and self.features.only_moves_data()
+        ):
+            arg_names = self.args.live_output_buffers() | OrderedSet(
+                name
+                for name in self.args.input_buffers
+                if name not in self.args.inplace_buffers
+            )
+            dtypes = [V.graph.get_dtype(name) for name in arg_names]
+
+            # Skip fp8 tensors (fnuz types don't set min_elem_per_thread) and 8-byte dtypes:
+            # at 16 elements per thread, an 8-byte tensor takes 128 bytes of registers per thread.
+            if (
+                any(dtype.itemsize == 2 for dtype in dtypes)
+                and all(dtype.itemsize <= 4 for dtype in dtypes)
+                and not any(
+                    dtype.is_floating_point and dtype.itemsize == 1 for dtype in dtypes
+                )
+            ):
+                out["data_movement_16bit"] = True
+
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

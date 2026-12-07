@@ -42,6 +42,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
@@ -52,7 +53,12 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 xblock = min(2 * bs, size_hints["x"])
                 return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
             return self._configs_1d(
-                size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+                size_hints,
+                bs,
+                hinted_configs,
+                triton_config_fn,
+                inductor_meta,
+                triton_meta,
             )
         if n == 2:
             return self._configs_2d(
@@ -70,8 +76,49 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         raise NotImplementedError(f"size_hints: {size_hints}")
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
+        """1D candidate configs. On sm_103, a `data_movement_16bit` kernel gets one config.
+
+        That config has 16 elements per thread. The default 8 per thread moves one 16-byte
+        vector of bf16: too few bytes in flight on sm_103 when the data is in L2.
+        GB300, bf16 cat [4096, 64, 64] + [4096, 64, 32] on dim 2:
+
+            config                                   data in L2    L2 flushed
+            XBLOCK=1024, 4 warps (8 per thread)       14.6 us        23.7 us
+            XBLOCK=2048, 4 warps (16 per thread)      11.1 us        23.6 us
+
+        Because `InductorBenchmarker.benchmark_gpu` flushes L2 before timing, flushed
+        times are nearly tied (7 of 8 cat shapes within 7%), so candidate order sways
+        autotune (picked in 29/32 copy runs as a 3rd candidate vs 6/32 listed first of 2).
+        Returning one config makes the pick deterministic. `coordinate_descent_tuning`
+        starts from it and may move away. Of five 1D configs timed on GB300 copies, none
+        was more than 0.2 us faster than this one.
+        """
+        device = (triton_meta or {}).get("device")
+        if (
+            device is not None
+            and device.type == "cuda"
+            and device.cc == 103
+            and inductor_meta.get("data_movement_16bit")
+            and not hinted_configs
+        ):
+            # 16 elements per thread at 4 warps: XBLOCK=2048 with 32-thread warps.
+            xblock = 16 * 4 * device.warp_size_or_default
+
+            # Larger blocks mean fewer programs: keep at least 4 per SM, else use the default configs.
+            if (
+                device.multi_processor_count > 0
+                and size_hints["x"] // xblock >= 4 * device.multi_processor_count
+            ):
+                return [triton_config_fn(size_hints, xblock, num_warps=4)]
+
         if not inductor_meta.get("autotune_pointwise", True) and not (
             inductor_meta.get("max_autotune")
             or inductor_meta.get("max_autotune_pointwise")
@@ -137,10 +184,16 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta, triton_meta
         )
         if len(configs) > 1:
             configs.extend(
@@ -204,10 +257,16 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
 
     def _configs_1d(
-        self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+        self,
+        size_hints,
+        bs,
+        hinted_configs,
+        triton_config_fn,
+        inductor_meta,
+        triton_meta: dict[str, Any] | None = None,
     ):
         configs = super()._configs_1d(
-            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
+            size_hints, bs, hinted_configs, triton_config_fn, inductor_meta, triton_meta
         )
         if len(configs) > 1:
             configs.append(

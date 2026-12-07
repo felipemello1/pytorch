@@ -536,6 +536,45 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
 
+    @parametrize(
+        "cc,multi_processor_count,numel,autotune_hints,uses_16_per_thread",
+        [
+            (103, 152, 1 << 24, (), True),
+            # Negative controls keep the configs of a kernel without the flag.
+            (100, 152, 1 << 24, (), False),  # sm_100
+            (103, 152, 1 << 20, (), False),  # 512 programs: under 4 per SM
+            (103, 16, 1 << 16, (), False),  # 16-SM MIG slice: 2 programs per SM
+            (103, 0, 1 << 24, (), False),  # SM count unknown
+            (103, 152, 1 << 24, (AutotuneHint.ONE_ELEMENT_PER_THREAD,), False),
+        ],
+    )
+    def test_pointwise_1d_data_movement_16bit(
+        self, cc, multi_processor_count, numel, autotune_hints, uses_16_per_thread
+    ):
+        device = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=multi_processor_count,
+            cc=cc,
+            warp_size=32,
+        )
+
+        def xblock_and_warps(inductor_meta):
+            configs = pointwise(
+                {"x": numel},
+                triton_meta={"device": device},
+                inductor_meta={"autotune_hints": autotune_hints, **inductor_meta},
+                return_configs=True,
+            )
+            return [(config.kwargs["XBLOCK"], config.num_warps) for config in configs]
+
+        flagged = xblock_and_warps({"data_movement_16bit": True})
+
+        if uses_16_per_thread:
+            self.assertEqual(flagged, [(2048, 4)])
+        else:
+            self.assertEqual(flagged, xblock_and_warps({}))
+
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
             type="cuda",
