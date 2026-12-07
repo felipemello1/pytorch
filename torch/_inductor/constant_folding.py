@@ -1,16 +1,31 @@
 import collections
+import logging
+import operator
 import typing_extensions
 from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.utils._pytree as pytree
+from torch._dynamo.utils import counters
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor.freezing_utils import maybe_set_is_frozen_param
+from torch._inductor.fx_utils import (
+    get_mutated_storages,
+    get_node_storage,
+    get_storage,
+)
+from torch._prims_common import is_non_overlapping_and_dense_or_false
+from torch.fx.experimental.const_fold import get_unique_attr_name_in_module
+from torch.fx.experimental.symbolic_shapes import free_symbols
+from torch.fx.passes.reinplace import _is_view_op
 from torch.utils._ordered_set import OrderedSet
 
 
+log = logging.getLogger(__name__)
+
 aten = torch.ops.aten
+prims = torch.ops.prims
 
 # We would like to split modules into two subgraphs for runtime weight updates to work correctly.
 # The use case and more information could be found at:
@@ -37,7 +52,7 @@ def replace_node_with_constant(
     node: torch.fx.Node,
     constant: torch.Tensor | None = None,
     name: str | None = None,
-) -> None:
+) -> torch.fx.Node:
     g = gm.graph
 
     if name:
@@ -72,6 +87,7 @@ def replace_node_with_constant(
         setattr(gm, qualname, constant)
         # mark any constants created during freezing
         maybe_set_is_frozen_param(constant)
+    return new_input_node
 
 
 def is_const_source(
@@ -425,3 +441,384 @@ def run_and_get_constant_graph(
     new_gm = torch.fx.GraphModule(gm, new_graph)
 
     return new_gm
+
+
+# Pointwise ops that lower to a math library call (libdevice on GPU). Inductor recomputes a
+# pointwise producer inside every consumer thread, so a subgraph with one is worth folding.
+_TRANSCENDENTAL_OPS = OrderedSet(
+    [
+        aten.acos,
+        aten.acosh,
+        aten.asin,
+        aten.asinh,
+        aten.atan,
+        aten.atan2,
+        aten.atanh,
+        aten.cos,
+        aten.cosh,
+        aten.digamma,
+        aten.erf,
+        aten.erfc,
+        aten.erfinv,
+        aten.exp,
+        aten.exp2,
+        aten.expm1,
+        aten.lgamma,
+        aten.log,
+        aten.log10,
+        aten.log1p,
+        aten.log2,
+        aten.logit,
+        aten.pow,
+        aten.sigmoid,
+        aten.sin,
+        aten.sinh,
+        aten.tan,
+        aten.tanh,
+    ]
+)
+
+# Ops whose output a constant must not capture: uninitialized memory (empty, resize) or the
+# bytes of a file (from_file).
+_UNFOLDABLE_OPS = OrderedSet(
+    [
+        aten._resize_output,
+        aten.empty,
+        aten.empty_like,
+        aten.empty_permuted,
+        aten.empty_strided,
+        aten.from_file,
+        aten.new_empty,
+        aten.new_empty_strided,
+        aten.resize,
+        aten.resize_as,
+        prims.empty,
+        prims.empty_permuted,
+        prims.empty_strided,
+    ]
+)
+
+# Eager computes the folded values, and it has kernels for nearly every op on these dtypes.
+# On fp8, uint16-64 or complex it lacks many that Inductor codegen still handles.
+_FOLDABLE_DTYPES = OrderedSet(
+    [
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ]
+)
+
+# Random ops, and ops whose output shape or scalar output depends on the input values.
+_UNFOLDABLE_TAGS = OrderedSet(
+    [
+        torch.Tag.nondeterministic_seeded,
+        torch.Tag.dynamic_output_shape,
+        torch.Tag.data_dependent_output,
+    ]
+)
+
+
+def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> bool:
+    """Replace small subgraphs that read no graph input with constants computed at compile time.
+
+    Example: under deterministic algorithms, `cu_seqlens` for two packed sequences of 1536
+    tokens runs 19 kernels per call:
+
+        iota(1536) -> repeat -> eq -> cumsum -> where -> scatter -> slice -> [0, 1536, 3072]
+
+    After this pass, the graph slices `_folded_scatter`, a 4-element int32 constant computed
+    once at compile time.
+
+    A node folds when:
+    (a) it is a pure aten or prims op: not mutable, random, data-dependent, `empty`, `resize`
+        or `from_file`;
+    (b) every node it reads folds too, so nothing that reads a placeholder or get_attr folds;
+    (c) each output is static, on the CPU or a present accelerator, has a dtype in
+        `_FOLDABLE_DTYPES` and is at most `max_bytes`;
+    (d) no op in the graph writes its storage in place.
+
+    A folded tensor read by a non-folded node becomes a constant if its subgraph holds an op
+    that is not cheap to recompute (`_is_cheap_to_recompute`): a lone `arange` stays. The
+    constants of one graph hold at most `max_bytes` in total. A constant that the graph
+    returns, or a view of it, is cloned, so callers can mutate the output.
+
+    Returns whether the pass changed the graph.
+    """
+    # Lazy import: post_grad imports this module.
+    from torch._inductor.fx_passes.post_grad import _received_into
+
+    graph = gm.graph
+    written_storages = get_mutated_storages(gm)
+    # irecv writes its buffer in place, though its schema is functional.
+    for node in graph.nodes:
+        for received in pytree.tree_leaves(_received_into(node)):
+            if (
+                isinstance(received, torch.fx.Node)
+                and (storage := get_node_storage(received)) is not None
+            ):
+                written_storages.add(storage)
+
+    # Find the nodes that fold, and those whose subgraph holds an op that is not cheap to
+    # recompute.
+    foldable = OrderedSet[torch.fx.Node]()
+    worth_folding = OrderedSet[torch.fx.Node]()
+    for node in graph.nodes:
+        if not _is_foldable(node, foldable, written_storages, max_bytes):
+            continue
+
+        foldable.add(node)
+        if not _is_cheap_to_recompute(node) or any(
+            input_node in worth_folding for input_node in node.all_input_nodes
+        ):
+            worth_folding.add(node)
+
+    # A folded tensor read by a non-folded node becomes a constant, until the graph's
+    # constants reach max_bytes. A view stays in the graph and reads the constant of the
+    # node that owns its storage.
+    to_materialize = OrderedSet[torch.fx.Node]()
+    total_bytes = 0
+    for node in foldable:
+        if not isinstance(node.meta["val"], torch.Tensor) or all(
+            user in foldable for user in node.users
+        ):
+            continue
+
+        base = _view_base(node)
+        fake = base.meta["val"]
+        if (
+            base in to_materialize
+            or base not in worth_folding
+            or not is_non_overlapping_and_dense_or_false(fake)
+        ):
+            continue
+
+        num_bytes = fake.numel() * fake.element_size()
+        if total_bytes + num_bytes <= max_bytes:
+            to_materialize.add(base)
+            total_bytes += num_bytes
+
+    if not to_materialize:
+        return False
+
+    # Run the subgraphs eagerly, on real tensors. A value is freed after its last use.
+    subgraph_nodes = OrderedSet[torch.fx.Node]()
+    pending = list(to_materialize)
+    while pending:
+        node = pending.pop()
+        if node not in subgraph_nodes:
+            subgraph_nodes.add(node)
+            pending.extend(node.all_input_nodes)
+
+    uses_left = {
+        node: sum(user in subgraph_nodes for user in node.users)
+        for node in subgraph_nodes
+    }
+    values: dict[torch.fx.Node, Any] = {}
+    constants: dict[torch.fx.Node, torch.Tensor] = {}
+    with (
+        torch.utils._python_dispatch._disable_current_modes(),
+        torch._C._DisableAutocast(),
+        torch.inference_mode(False),
+        torch.no_grad(),
+    ):
+        for node in graph.nodes:
+            if node not in subgraph_nodes:
+                continue
+
+            # A node whose input failed in eager is skipped.
+            if all(input_node in values for input_node in node.all_input_nodes):
+                args, kwargs = torch.fx.node.map_arg(
+                    (node.args, node.kwargs), values.__getitem__
+                )
+                try:
+                    values[node] = node.target(*args, **kwargs)  # type: ignore[operator]
+                except (RuntimeError, NotImplementedError) as error:
+                    # E.g. eager has no kernel for this dtype, or no deterministic one.
+                    log.debug("Not folding %s: eager raised %s", node, error)
+
+            for input_node in node.all_input_nodes:
+                uses_left[input_node] -= 1
+                if uses_left[input_node] == 0 and input_node not in to_materialize:
+                    values.pop(input_node, None)
+
+        for node in to_materialize:
+            if node not in values:
+                continue
+
+            # They differ only if the op's meta function disagrees with its eager kernel.
+            fake, value = node.meta["val"], values[node]
+            if value.shape != fake.shape or value.dtype != fake.dtype:
+                log.debug(
+                    "Not folding %s: eager returned %s %s, the graph traced %s %s",
+                    node,
+                    value.dtype,
+                    value.shape,
+                    fake.dtype,
+                    fake.shape,
+                )
+                continue
+
+            # A compact copy with the traced strides, device and pinning.
+            constant = aten.empty_strided.default(
+                fake.shape,
+                fake.stride(),
+                dtype=fake.dtype,
+                device=fake.device,
+                pin_memory=fake.is_pinned(),
+            )
+            constants[node] = aten.copy_.default(constant, value)
+
+    # Swap in the constants, then erase the subgraphs they replace.
+    for node, constant in constants.items():
+        fake = node.meta["val"]
+        name = get_unique_attr_name_in_module(gm, f"_folded_{node.name}")
+        constant_node = replace_node_with_constant(gm, node, constant, name=name)
+        if _aliases_reach_output(constant_node):
+            with graph.inserting_after(constant_node):
+                clone = graph.call_function(aten.clone.default, (constant_node,))
+            clone.meta.update(constant_node.meta)
+            clone.meta["val"] = fake.clone()
+            constant_node.replace_all_uses_with(
+                clone, delete_user_cb=lambda user: user is not clone
+            )
+
+    for node in reversed(foldable):
+        if node not in constants and not node.users:
+            graph.erase_node(node)
+
+    counters["inductor"]["folded_constructor_constants"] += len(constants)
+    return bool(constants)
+
+
+def _is_foldable(
+    node: torch.fx.Node,
+    foldable: OrderedSet[torch.fx.Node],
+    written_storages: OrderedSet[int],
+    max_bytes: int,
+) -> bool:
+    """Whether `node` meets rules (a) to (d) of `fold_constructor_subgraphs`."""
+    if node.op != "call_function" or any(
+        input_node not in foldable for input_node in node.all_input_nodes
+    ):
+        return False
+
+    target = node.target
+    if target is not operator.getitem and (
+        not isinstance(target, torch._ops.OpOverload)
+        or target.namespace not in ("aten", "prims")
+        or target._schema.is_mutable
+        or any(tag in _UNFOLDABLE_TAGS for tag in target.tags)
+        or target.overloadpacket in _UNFOLDABLE_OPS
+        or target in _dont_constant_fold
+    ):
+        return False
+
+    val = node.meta.get("val")
+    outputs = val if isinstance(val, (list, tuple)) else [val]
+    return len(outputs) > 0 and all(
+        isinstance(output, torch.Tensor)
+        and output.layout == torch.strided
+        and not output.is_nested
+        and torch._C._has_storage(output)
+        and output.dtype in _FOLDABLE_DTYPES
+        and _runs_eagerly_on(output.device)
+        and not free_symbols(output)
+        and output.numel() * output.element_size() <= max_bytes
+        and get_storage(output) not in written_storages
+        for output in outputs
+    )
+
+
+def _runs_eagerly_on(device: torch.device) -> bool:
+    """Whether this process can run eager kernels on `device`: the CPU or a present accelerator.
+
+    Example: on a host with one GPU, `cpu`, `cuda` and `cuda:0` -> True; `cuda:1` and `meta`
+    -> False.
+    """
+    if device.type == "cpu":
+        return True
+
+    accelerator = torch.accelerator.current_accelerator()
+    return (
+        accelerator is not None
+        and accelerator.type == device.type
+        and (device.index or 0) < torch.accelerator.device_count()
+    )
+
+
+def _is_cheap_to_recompute(node: torch.fx.Node) -> bool:
+    """Whether `node` is a view, a constructor, or a pointwise op that is not a math-library call.
+
+        iota, full, view, getitem        -> True
+        mul, add, where                  -> True: Inductor inlines them into each consumer
+        pow, cos (_TRANSCENDENTAL_OPS)   -> False: a math-library call per element
+        cumsum, scatter, sort            -> False: a kernel of their own
+        flip, repeat, cat                -> False, though Inductor turns them into index math
+
+    So `iota -> mul -> cumsum` is worth a constant, and `iota -> mul` is not.
+    """
+    target = node.target
+    if target is operator.getitem or _is_view_op(target) or not node.all_input_nodes:
+        return True
+
+    return (
+        isinstance(target, torch._ops.OpOverload)
+        and torch.Tag.pointwise in target.tags
+        and target.overloadpacket not in _TRANSCENDENTAL_OPS
+    )
+
+
+def _view_base(node: torch.fx.Node) -> torch.fx.Node:
+    """Walk up view ops to the node that owns the storage.
+
+    Example: for `cos -> unsqueeze -> expand`, `_view_base(expand)` is `cos`. For
+    `getitem(split(cos), 1)`, it is `cos`; for `getitem(sort(x), 0)`, the getitem.
+    """
+    while True:
+        view = node.args[0] if node.target is operator.getitem else node
+        if not (
+            isinstance(view, torch.fx.Node)
+            and _is_view_op(view.target)
+            and isinstance(base := view.args[0], torch.fx.Node)
+        ):
+            return node
+
+        node = base
+
+
+def _aliases_reach_output(node: torch.fx.Node) -> bool:
+    """Whether the graph returns `node` or a tensor that may alias it.
+
+    Example: `return constant[:3]` -> True; `return constant + x` -> False.
+    """
+    visited = OrderedSet([node])
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        for user in current.users:
+            if user.op == "output":
+                return True
+
+            if user in visited:
+                continue
+
+            # An item of an alias, a view of `current`, or an op that may return an input.
+            target = user.target
+            if (
+                target is operator.getitem
+                or (_is_view_op(target) and user.args[0] is current)
+                or (
+                    isinstance(target, torch._ops.OpOverload)
+                    and torch.Tag.maybe_aliasing_or_mutating in target.tags
+                )
+            ):
+                visited.add(user)
+                pending.append(user)
+    return False

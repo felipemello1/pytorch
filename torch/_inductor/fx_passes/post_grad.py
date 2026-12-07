@@ -51,6 +51,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
 from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
+from ..constant_folding import fold_constructor_subgraphs
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -384,10 +385,13 @@ def respecialize_current_device_nodes(graph: torch.fx.Graph) -> None:
         graph.erase_node(node)
 
 
-def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
+def post_grad_passes(
+    gm: torch.fx.GraphModule, is_inference: bool, *, is_subgraph: bool = False
+):
     """
     Passes that run on after grad.  This is called once on the forwards
-    graph and once on the backwards graph.
+    graph and once on the backwards graph, and on each HOP subgraph they hold
+    (is_subgraph=True).
 
     The IR here has been normalized and functionalized.
     """
@@ -535,6 +539,43 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
     )
 
     fake_tensor_updater.incremental_update()
+
+    from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+    # Skipped where a constant can't live:
+    # - a HOP subgraph can be a pointwise-only body (flex_attention score_mod) with no buffers;
+    # - AOTInductor ships constants as named weights that users can load or replace
+    #   (load_constants); folded ones have no name in the user's weights;
+    # - compile-on-one-rank shares one compiled graph, but a constant is on one rank's device;
+    # - the FX wrapper keeps graph constants as real tensors in node meta, and its fake
+    #   propagation rejects them.
+    # Skipped in modes that choose each op's kernel for its numerics, since eager kernels
+    # compute the constants: batch-invariant, strict numerics, and Inductor's deterministic
+    # mode while eager can still pick nondeterministic kernels (atomics in scatter_add).
+    # TODO: fold in invoke_subgraph bodies too, e.g. a RoPE table rebuilt by every repeated
+    # layer. This needs _recursive_post_grad_passes to tell invoke_subgraph bodies from
+    # pointwise-only ones, and a test that Inductor lowers a get_attr inside them.
+    if (
+        config.constant_fold_constructor_subgraphs
+        and not is_subgraph
+        and not V.aot_compilation
+        and not _coor_enabled()
+        and not config.fx_wrapper
+        and not config.batch_invariant
+        and config.numerics != "strict"
+        and (not config.deterministic or torch.are_deterministic_algorithms_enabled())
+    ):
+        changed_graph = GraphTransformObserver(
+            gm, "constant_fold_constructor_subgraphs"
+        ).apply_gm_pass(
+            functools.partial(
+                fold_constructor_subgraphs,
+                max_bytes=config.constant_fold_constructor_subgraphs_max_bytes,
+            )
+        )
+        # A clone of a returned constant needs its own fake storage, and its views with it.
+        if changed_graph:
+            fake_tensor_updater.incremental_update()
 
     for device, custom_backend_pass in custom_backend_passes.items():
         if custom_backend_pass is not None:
