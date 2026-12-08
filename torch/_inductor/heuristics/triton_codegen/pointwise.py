@@ -72,11 +72,21 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
     ):
-        if not inductor_meta.get("autotune_pointwise", True) and not (
-            inductor_meta.get("max_autotune")
-            or inductor_meta.get("max_autotune_pointwise")
-        ):
+        max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
+            "max_autotune_pointwise"
+        )
+        if not max_autotune and not inductor_meta.get("autotune_pointwise", True):
             return [triton_config_fn(size_hints, bs)]
+
+        # Default autotuning times the configs on the first call, and with a dynamic
+        # xnumel its pick serves every size. A small first call can't tell them apart,
+        # so keep one config: the hinted one (bucketize's 1 element per thread) or bs.
+        # TODO: max_autotune and coordinate descent also time only the first call, so a
+        # small one can pick a block that is slow at large sizes (SwiGLU [16384, 2, 2048]
+        # bf16, GB300: 512/8 warps 61.6 us vs 1024/4 31.6 us). Needs re-tuning by size.
+        if not max_autotune and inductor_meta.get("dynamic_xnumel"):
+            return hinted_configs[:1] or [triton_config_fn(size_hints, bs)]
+
         return [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),

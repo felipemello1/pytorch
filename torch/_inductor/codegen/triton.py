@@ -8221,6 +8221,13 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         }
         if self.mix_order_reduction:
             out["RSPLIT_SIZE"] = self.rsplit_size
+        # An xnumel provably equal to 1 has no mask (`_has_constant_mask`), so its
+        # kernel needs the XBLOCK=1 config of its size hint.
+        xnumel = V.graph.sizevars.simplify(self.numels["x"])
+        if not isinstance(xnumel, (sympy.Integer, int)) and not (
+            V.graph.sizevars.statically_known_equals(xnumel, 1)
+        ):
+            out["dynamic_xnumel"] = True
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

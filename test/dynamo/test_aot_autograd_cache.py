@@ -436,7 +436,8 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        autotune_expect = 2 if device == GPU_TYPE else 0
+        # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
+        autotune_expect = 2 if device == GPU_TYPE and not dynamic else 0
 
         if functorch_config.bundled_autograd_cache:
             self.assertEqual(len(cache_info.inductor_artifacts), 0)
@@ -2576,7 +2577,8 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        autotune_expect = 2 if device == GPU_TYPE else 0
+        # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
+        autotune_expect = 2 if device == GPU_TYPE and not dynamic else 0
 
         if functorch_config.bundled_autograd_cache:
             self.assertEqual(len(cache_info.inductor_artifacts), 0)

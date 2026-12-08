@@ -5749,7 +5749,9 @@ class TestMaxAutotuneRemoteCache(TestCase):
                 torch.compile(mm, dynamic=dynamic)(a, b)
                 reset()
             global_stats.report()
-            self.assertEqual(global_stats.autotune_remote, Stats(2, 3, 2))
+            # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
+            expected = Stats(0, 0, 0) if dynamic else Stats(2, 3, 2)
+            self.assertEqual(global_stats.autotune_remote, expected)
 
 
 class _TestTritonTemplateCaller(TritonTemplateCaller):

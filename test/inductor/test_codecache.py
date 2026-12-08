@@ -1325,7 +1325,8 @@ class TestFxGraphCache(TestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        autotune_expect = 1 if device == GPU_TYPE else 0
+        # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
+        autotune_expect = 1 if device == GPU_TYPE and not dynamic else 0
 
         self.assertEqual(len(cache_info.inductor_artifacts), 1)
         self.assertEqual(len(cache_info.autotune_artifacts), autotune_expect)
@@ -1426,7 +1427,8 @@ class TestFxGraphCache(TestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        autotune_expect = 2 if device == GPU_TYPE else 0
+        # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
+        autotune_expect = 2 if device == GPU_TYPE and not dynamic else 0
         self.assertEqual(len(cache_info.inductor_artifacts), 2)
         self.assertEqual(len(cache_info.autotune_artifacts), autotune_expect)
         self.assertEqual(len(cache_info.aot_autograd_artifacts), 1)
