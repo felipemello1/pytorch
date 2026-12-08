@@ -20,15 +20,22 @@ from torch._export.utils import _is_cia_op
 from torch._ops import DispatchKey
 from torch._subclasses import FakeTensorMode
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM70OrLater, TEST_CUDA, tf32_off
+from torch.testing._internal.common_cuda import (
+    SM70OrLater,
+    SM80OrLater,
+    TEST_CUDA,
+    tf32_off,
+)
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
     onlyNativeDeviceTypes,
+    onlyOn,
     ops,
     skip,
+    skipCUDAIf,
     skipOps,
     xfail,
 )
@@ -1923,6 +1930,49 @@ class DecompOneOffTests(TestCase):
 
             self.assertEqual(res.dtype, torch.float32)
             self.assertEqual(res, ref)
+
+    @onlyOn(["cpu", "cuda", "xpu"])
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @skipIfCrossRef
+    def test_baddbmm_out_dtype_decomp(self, device):
+        a = torch.randn(2, 4, 8, dtype=torch.bfloat16, device=device)
+        b = torch.randn(2, 8, 4, dtype=torch.bfloat16, device=device)
+        # 200 * 200 * 8 overflows fp16 (max 65504) unless alpha scales it first.
+        big = torch.full((2, 4, 8), 200.0, dtype=torch.float16, device=device)
+        # batch1, batch2, out_dtype, bias dtype, bias shape (broadcast), beta, alpha;
+        # beta == 0 ignores a NaN bias.
+        cases = [
+            (a, b, torch.float32, torch.float32, (2, 4, 4), 1, 1),
+            (a, b, torch.float32, torch.bfloat16, (4,), 2, 3),
+            (a, b, torch.float32, torch.float32, (2, 4, 4), 0, 0.5),
+            (big, big.mT, torch.float16, torch.float16, (4,), 1, 1e-3),
+        ]
+        if self.device_type in ("cpu", "cuda"):
+            # alpha == 0: CPU and CUDA BLAS skip the product, so inf in a batch
+            # gives no NaN.
+            inf_a = a.clone()
+            inf_a[0, 0, 0] = float("inf")
+            cases.append((inf_a, b, torch.float32, torch.float32, (4,), 1, 0))
+        for batch1, batch2, out_dtype, bias_dtype, bias_shape, beta, alpha in cases:
+            c = torch.randn(bias_shape, dtype=bias_dtype, device=device)
+            if beta == 0:
+                c.fill_(float("nan"))
+            kwargs = {"beta": beta, "alpha": alpha}
+            ref = torch.ops.aten.baddbmm.dtype(c, batch1, batch2, out_dtype, **kwargs)
+            res = torch._decomp.decompositions.baddbmm_dtype(
+                c, batch1, batch2, out_dtype=out_dtype, **kwargs
+            )
+            self.assertEqual(res.dtype, out_dtype)
+            self.assertEqual(res, ref)
+
+        # A full-size, non-contiguous bias still gives eager's contiguous output.
+        c = torch.randn(2, 4, 4, device=device).mT
+        ref = torch.ops.aten.baddbmm.dtype(c, a, b, torch.float32, beta=2, alpha=3)
+        res = torch._decomp.decompositions.baddbmm_dtype(
+            c, a, b, out_dtype=torch.float32, beta=2, alpha=3
+        )
+        self.assertEqual(res.stride(), ref.stride())
+        self.assertEqual(res, ref)
 
     @onlyCPU
     @skipIfCrossRef

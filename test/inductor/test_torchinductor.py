@@ -12287,6 +12287,84 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 rtol=0.001,
             )
 
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda", "xpu"),
+        "out_dtype requires CPU, CUDA, or XPU",
+    )
+    @skipCUDAIf(not SM80OrLater, "bf16 GEMMs need SM80 or later")
+    @config.patch(cpp_wrapper=True)
+    def test_baddbmm_out_dtype_cpp_wrapper(self):
+        a = torch.randn(2, 5, 7, dtype=torch.bfloat16, device=self.device)
+        b = torch.randn(2, 7, 3, dtype=torch.bfloat16, device=self.device)
+        # alpha == 0 skips the GEMM on CPU and CUDA, like their BLAS: inf in a
+        # batch gives no NaN.
+        alpha_zero_a = a.clone()
+        if self.device in ("cpu", "cuda"):
+            alpha_zero_a[0, 0, 0] = float("inf")
+        # 2 * 200 * 200 * 7 overflows fp16 (max 65504) unless alpha scales it first.
+        big_a = torch.full((2, 5, 7), 200.0, dtype=torch.float16, device=self.device)
+        big_b = torch.full((2, 7, 3), 200.0, dtype=torch.float16, device=self.device)
+        # bias shape, batch1, batch2, out_dtype, alpha
+        cases = [
+            ((3,), a, b, torch.float32, 2.0),
+            ((), a, b, torch.float32, 2.0),
+            ((3,), alpha_zero_a, b, torch.float32, 0.0),
+            # out_dtype == batch dtype lowers as plain baddbmm.
+            ((3,), big_a, big_b, torch.float16, 1e-3),
+        ]
+        for bias_shape, batch1, batch2, out_dtype, alpha in cases:
+
+            def fn(bias, x, y):
+                # x * 2 is not a graph input: its flexible layout runs tuned_bmm's CPU
+                # layout check.
+                return torch.baddbmm(
+                    bias, x * 2, y, out_dtype=out_dtype, beta=0.5, alpha=alpha
+                )
+
+            bias = torch.randn(bias_shape, dtype=out_dtype, device=self.device)
+            with self.subTest(bias_shape=bias_shape, out_dtype=out_dtype, alpha=alpha):
+                torch._dynamo.reset()
+                expected = fn(bias, batch1, batch2)
+                actual, (code, *_) = run_and_get_code(
+                    torch.compile(fn, fullgraph=True), bias, batch1, batch2
+                )
+                self.assertEqual(actual, expected)
+                if alpha == 0 and self.device in ("cpu", "cuda"):
+                    self.assertNotIn("bmm_dtype", code)
+
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda", "xpu"),
+        "out_dtype requires CPU, CUDA, or XPU",
+    )
+    def test_baddbmm_out_dtype_errors(self):
+        a = torch.randn(2, 5, 7, dtype=torch.bfloat16, device=self.device)
+        b = torch.randn(2, 7, 3, dtype=torch.bfloat16, device=self.device)
+        # bias, beta, error. beta == 0 ignores the bias values, not its shape or device.
+        cases = [
+            # fp16 is neither out_dtype nor the batch dtype.
+            (
+                torch.randn(3, dtype=torch.float16, device=self.device),
+                1.0,
+                "self dtype",
+            ),
+            # [2, 5, 4] doesn't broadcast to the [2, 5, 3] output. XPU says "expanable".
+            (torch.randn(2, 5, 4, device=self.device), 0.0, "expan"),
+        ]
+        if self.device != "cpu":
+            cases.append((torch.tensor(1.0), 0.0, "(same|expected) device"))
+        for bias, beta, error in cases:
+
+            def fn(bias, x, y):
+                return torch.baddbmm(bias, x, y, out_dtype=torch.float32, beta=beta)
+
+            with self.subTest(bias=bias.shape, device=bias.device, beta=beta):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    fn(bias, a, b)
+                torch._dynamo.reset()
+                # Compiled raises while tracing, before any kernel runs.
+                with self.assertRaisesRegex(torch._dynamo.exc.TorchRuntimeError, error):
+                    torch.compile(fn, fullgraph=True)(bias, a, b)
+
     @config.patch({"triton.max_tiles": 2})
     def test_fuse_tiled(self):
         def fn(a, b, c):

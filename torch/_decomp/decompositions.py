@@ -6074,7 +6074,7 @@ def register_inplace(aten_op, outplace_op):
     return inplace_op
 
 
-@register_decomposition([aten.baddbmm])
+@register_decomposition([aten.baddbmm.default, aten.baddbmm.out])
 @out_wrapper(exact_dtype=True)
 @pw_cast_for_opmath
 def baddbmm(self, batch1, batch2, beta=1, alpha=1):
@@ -6089,6 +6089,65 @@ def baddbmm(self, batch1, batch2, beta=1, alpha=1):
     if not isinstance(beta, numbers.Number) or beta != 1:
         self = self * beta
     return self + result
+
+
+def _gemm_skipped_at_alpha_zero(alpha: NumberType, device: torch.device) -> bool:
+    """Whether eager's GEMM skips the product because alpha is the constant 0.
+
+    BLAS (cuBLAS, MKL, OpenBLAS) does not read A and B when alpha == 0, so inf
+    and NaN in them don't reach the output:
+
+        alpha=0 on CPU or CUDA        True
+        alpha=0 on XPU                False: computes 0 * (A @ B)
+        alpha a SymFloat              False: no guard on its value
+
+    A CPU build with no BLAS GEMM for the input dtype (e.g. fp16 on OpenBLAS
+    without shgemm) runs a loop that multiplies by alpha: 0 * inf is NaN there.
+    """
+    return (
+        isinstance(alpha, numbers.Number)
+        and alpha == 0
+        and device.type in ("cpu", "cuda")
+    )
+
+
+@register_decomposition([aten.baddbmm.dtype, aten.baddbmm.dtype_out])
+@out_wrapper(exact_dtype=True)
+def baddbmm_dtype(
+    self: Tensor,
+    batch1: Tensor,
+    batch2: Tensor,
+    out_dtype: torch.dtype,
+    beta: NumberType = 1,
+    alpha: NumberType = 1,
+):
+    torch._check(
+        self.dtype in (out_dtype, batch1.dtype),
+        lambda: f"self dtype must match either out_dtype or batch1 dtype, but got {self.dtype}",
+    )
+    utils.check_same_device(self, batch1, allow_cpu_scalar_tensors=False)
+
+    # Same dtype: eager runs plain baddbmm, which scales fp16 in fp32 and
+    # truncates alpha and beta to int for int dtypes.
+    if out_dtype == batch1.dtype:
+        return torch.baddbmm(self, batch1, batch2, beta=beta, alpha=alpha)
+
+    result = torch.bmm(batch1, batch2, out_dtype=out_dtype)
+    # Like eager, check self's shape even when beta == 0 ignores its values.
+    self.expand_as(result)
+    if _gemm_skipped_at_alpha_zero(alpha, batch1.device):
+        # Skip the product like eager: inf and NaN in the batches don't propagate.
+        result = torch.zeros(result.shape, dtype=out_dtype, device=result.device)
+    elif not isinstance(alpha, numbers.Number) or alpha != 1:
+        result = result * alpha
+    if beta == 0:
+        return result
+
+    self = self.to(out_dtype)
+    if not isinstance(beta, numbers.Number) or beta != 1:
+        self = self * beta
+    # result first: the add takes its strides, so the output is contiguous like eager's.
+    return result + self
 
 
 @register_decomposition(aten.floor_divide)
