@@ -784,7 +784,7 @@ class CachingAutotuner(KernelInterface):
         if (max_xblock := self.inductor_meta.get("max_xblock")) is not None:
             for cfg in self.configs:
                 if cfg.kwargs.get("XBLOCK", 1) > max_xblock:
-                    raise ValueError(
+                    raise RuntimeError(
                         f"Config XBLOCK={cfg.kwargs['XBLOCK']} exceeds max_xblock={max_xblock} "
                         f"for kernel {self.inductor_meta.get('kernel_name')!r}"
                     )
@@ -4119,13 +4119,6 @@ def cached_autotune(
             configs, size_hints, inductor_meta
         )
     if (max_xblock := inductor_meta.get("max_xblock")) is not None:
-        if (
-            min_xblock := inductor_meta.get("min_xblock")
-        ) is not None and min_xblock > max_xblock:
-            raise RuntimeError(
-                f"min_xblock={min_xblock} exceeds max_xblock={max_xblock} "
-                f"for kernel {name!r}"
-            )
         configs = _enforce_max_xblock(configs, max_xblock)
     configs = unique_configs(configs)
     shared = {
@@ -4424,17 +4417,22 @@ def _enforce_native_matmul_config_min_xblock(
 
 
 def _enforce_max_xblock(configs: list[Config], max_xblock: int) -> list[Config]:
-    """Ensure every config respects the kernel's per-kernel XBLOCK cap.
+    """Filter or clamp configs so every launched `XBLOCK <= max_xblock`.
 
-    When TritonKernel drops xmask because xnumel is a multiple of max_xblock
-    (a power of 2 < TRITON_MAX_BLOCK["X"]), every launched config must have
-    XBLOCK <= max_xblock.
+    Drops configs above `max_xblock` when valid ones remain; clamps all configs
+    to `max_xblock` only when every candidate exceeds the cap (e.g. custom or
+    `max_autotune` config lists):
+
+        XBLOCKs [512, 2048], max_xblock=1024  -> [512]
+        XBLOCKs [2048, 4096], max_xblock=1024 -> [1024, 1024]
     """
     valid = [cfg for cfg in configs if cfg.kwargs.get("XBLOCK", 1) <= max_xblock]
     if len(valid) == len(configs):
         return configs
+
     if valid:
         return valid
+
     clamped: list[Config] = []
     for cfg in configs:
         new_cfg = copy.deepcopy(cfg)
