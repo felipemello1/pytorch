@@ -9445,9 +9445,11 @@ foreach_add_list = register_foreach_pointwise(
 foreach_add_scalar = register_foreach_pointwise(
     aten._foreach_add.Scalar, add, allow_alpha=True
 )
-register_foreach_pointwise(aten._foreach_add.Tensor, add, allow_alpha=True)
+foreach_add_tensor = register_foreach_pointwise(
+    aten._foreach_add.Tensor, add, allow_alpha=True
+)
 foreach_mul_list = register_foreach_pointwise(aten._foreach_mul.List, mul)
-register_foreach_pointwise(aten._foreach_mul.Tensor, mul)
+foreach_mul_tensor = register_foreach_pointwise(aten._foreach_mul.Tensor, mul)
 foreach_mul_scalar = register_foreach_pointwise(aten._foreach_mul.Scalar, mul)
 register_foreach_pointwise(aten._foreach_sub.List, sub, allow_alpha=True)
 register_foreach_pointwise(aten._foreach_sub.Scalar, sub, allow_alpha=True)
@@ -9457,7 +9459,7 @@ register_foreach_pointwise(aten._foreach_pow.Scalar, pow)
 register_foreach_pointwise(aten._foreach_pow.List, pow)
 register_foreach_pointwise(aten._foreach_pow.ScalarAndTensor, pow)
 foreach_div_list = register_foreach_pointwise(aten._foreach_div.List, div)
-register_foreach_pointwise(aten._foreach_div.Tensor, div)
+foreach_div_tensor = register_foreach_pointwise(aten._foreach_div.Tensor, div)
 foreach_div_scalar = register_foreach_pointwise(aten._foreach_div.Scalar, div)
 register_foreach_pointwise(aten._foreach_sqrt, sqrt)
 register_foreach_pointwise(aten._foreach_rsqrt, rsqrt)
@@ -9500,16 +9502,25 @@ register_foreach_inplace(
     aten._foreach_add_.Scalar, aten._foreach_add.Scalar, foreach_add_scalar
 )
 register_foreach_inplace(
+    aten._foreach_add_.Tensor, aten._foreach_add.Tensor, foreach_add_tensor
+)
+register_foreach_inplace(
     aten._foreach_mul_.List, aten._foreach_mul.List, foreach_mul_list
 )
 register_foreach_inplace(
     aten._foreach_mul_.Scalar, aten._foreach_mul.Scalar, foreach_mul_scalar
 )
 register_foreach_inplace(
+    aten._foreach_mul_.Tensor, aten._foreach_mul.Tensor, foreach_mul_tensor
+)
+register_foreach_inplace(
     aten._foreach_div_.List, aten._foreach_div.List, foreach_div_list
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_div_.Tensor, aten._foreach_div.Tensor, foreach_div_tensor
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy

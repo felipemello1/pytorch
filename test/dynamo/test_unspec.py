@@ -26,6 +26,7 @@ from torch.testing._internal.common_device_type import (
     Capability,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     requires_capabilities,
     skipXPUIf,
 )
@@ -2090,8 +2091,9 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
             [torch.float64],
             [torch.float32, torch.float64],
         ]
-        # Eager CPU add rounds the scalar to bf16/fp16; see the TODO in
-        # _tensorify_python_scalars.py.
+        # On CPU, bf16/fp16 foreach add specializes (see
+        # test_unspecialized_float_foreach_add_cpu_low_precision), and eager
+        # in-place mul rounds the scalar while the functionalized graph does not.
         if device != "cpu":
             dtype_lists += [
                 [torch.bfloat16],
@@ -2111,6 +2113,26 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
                 self.assertGreater(cnt.frame_count, 1)
             else:
                 self.assertEqual(cnt.frame_count, 1)
+
+    @onlyCPU
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_add_cpu_low_precision(self, device, backend):
+        # Eager CPU add rounds the scalar to bf16/fp16, so the float specializes and
+        # compiled add matches eager bitwise. In bf16, eager [-2.0] + 2.003 is 0.0;
+        # an unrounded fp32 scalar would give 0.003.
+        for dtype in (torch.bfloat16, torch.float16):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            compiled_add = torch.compile(
+                lambda xs, s: torch._foreach_add(xs, s), backend=cnt
+            )
+            xs = [torch.tensor([-2.0, 1.0], device=device, dtype=dtype)]
+            for s in (2.003, 0.37, 2.9):
+                self.assertEqual(
+                    compiled_add(xs, s), torch._foreach_add(xs, s), atol=0, rtol=0
+                )
+            self.assertGreater(cnt.frame_count, 1)
 
     @parametrize("backend", ["inductor", "aot_eager"])
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)

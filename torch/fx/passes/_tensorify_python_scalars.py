@@ -121,6 +121,9 @@ SUPPORTED_OPS = {
     # on `_foreach_addcdiv.Scalar` (foreach RMSprop) still specialize lr, so a schedule
     # recompiles until recompile_limit. They need an FMA-exact lowering, like the
     # `aten.addcmul` one for `alpha=` below.
+    # TODO: the backward of `_foreach_div.Scalar` calls `aten.div.Scalar(grad, s)`,
+    # which is not supported here, so foreach div on lists that require grad still
+    # specializes s. It needs the CUDA reciprocal rewrite used for `_foreach_div.Scalar`.
 }
 
 # Ops whose keyword-only `alpha` scalar multiplies args[1] before add/sub.
@@ -309,9 +312,9 @@ def _tensorify_impl(
 
         # Upcast is irrelevant for bool outputs. Keep complex targets' real dtype.
         if compute_dtype != torch.bool:
-            # TODO: eager CPU add (and Inductor's CPU `add` of a constant) rounds the
-            # scalar to a bf16/fp16 tensor's dtype first. Here it stays fp32, so a
-            # tensorified CPU add can be 1 bf16/fp16 ulp off eager.
+            # TODO: eager CPU add rounds the scalar to a bf16/fp16 tensor's dtype; here it
+            # stays fp32, so CPU `add.Tensor` can be off by half the scalar's ulp (bf16
+            # [-2.0] + 2.003: 0.003, eager 0.0). Inductor's CPU add should round it.
             target_dtype = (
                 corresponding_real_dtype(compute_dtype)
                 if compute_dtype.is_complex
@@ -623,16 +626,31 @@ def _tensorify_impl(
                         failed_tensorify_ops.add(str(node.target))
                         continue
 
+                # Eager CPU add rounds the scalar to a bf16/fp16 entry's dtype, but
+                # Inductor's CPU add of a 0-d fp32 tensor doesn't: the float specializes.
+                if (
+                    transform
+                    and replacement_op is torch.ops.aten._foreach_add.List
+                    and any(
+                        v.device.type == "cpu"
+                        and v.dtype in (torch.bfloat16, torch.float16)
+                        for v in out_val
+                    )
+                ):
+                    failed_tensorify_ops.add(str(node.target))
+                    continue
+
                 # `_foreach_add.List` takes one scalar tensor per list entry.
                 if transform and replacement_op is torch.ops.aten._foreach_add.List:
                     args[1] = [args[1]] * len(args[0])
 
                 # Eager CUDA `_foreach_div.Scalar` multiplies by the fp64 reciprocal
-                # (`scalar_reciprocal`). CPU and MPS divide, as `_foreach_div.Tensor` does.
+                # (`scalar_reciprocal`). Lists with a non-CPU entry do the same, as
+                # Inductor's `div_prim` does for a constant divisor. CPU divides.
                 if (
                     transform
                     and replacement_op is torch.ops.aten._foreach_div.Tensor
-                    and any(v.device.type == "cuda" for v in out_val)
+                    and any(v.device.type != "cpu" for v in out_val)
                 ):
                     scalar_dtype = args[1].node.meta["val"].dtype
                     args[1] = torch.ops.aten.reciprocal.default(

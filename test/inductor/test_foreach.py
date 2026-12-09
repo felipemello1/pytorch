@@ -1090,7 +1090,9 @@ class ForeachTests(TestCase):
         unittest.skip("requires GPU"),
         lambda params: params["device"] != "cpu" and (not HAS_GPU),
     )
-    @parametrize("case", ("add", "mul_self", "sgd_momentum"))
+    @parametrize(
+        "case", ("add", "mul_self", "mul_tensor", "div_tensor", "sgd_momentum")
+    )
     @parametrize("device", ("cpu", GPU_TYPE))
     def test_inplace_foreach_computed_into_target(self, device, case):
         # The value of an in-place foreach op that reads its target only where
@@ -1116,6 +1118,10 @@ class ForeachTests(TestCase):
         def fn(x, y):
             if case == "add":
                 torch._foreach_add_([x], [y])
+            elif case == "mul_tensor":
+                torch._foreach_mul_([x], y[0, 0])
+            elif case == "div_tensor":
+                torch._foreach_div_([x], y[0, 0])
             else:
                 torch._foreach_mul_([x], [x])
 
