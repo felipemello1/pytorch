@@ -181,20 +181,11 @@ def addmm_patterns_init():
 
         equal_shape_inputs = [weight_inputs]
 
+        bias_inputs: list[str] = []
         if "b1" in match.kwargs:
             bias_inputs = ["b1", "b2"]
             if "b3" in match.kwargs:
                 bias_inputs.append("b3")
-
-            # The fused addmm concatenates the biases along dim 0, so each needs one entry
-            # per output column. Broadcasting biases such as (1,) or (1, n) stay unfused.
-            if not all(
-                match.kwargs[b].meta["val"].shape
-                == match.kwargs[w].meta["val"].shape[-1:]
-                for w, b in zip(weight_inputs, bias_inputs)
-            ):
-                return False
-
             equal_shape_inputs.append(bias_inputs)
 
         for equal_shape_group in equal_shape_inputs:
@@ -206,7 +197,14 @@ def addmm_patterns_init():
                 for inp in inps
             ):
                 return False
-        return True
+
+        # The fused addmm concatenates the biases along dim 0, so each needs one entry
+        # per output column. Broadcasting biases such as (1,) or (1, n) stay unfused.
+        # After the get_attr check: a graph input's symbolic shape would be guarded on.
+        return all(
+            match.kwargs[b].meta["val"].shape == match.kwargs[w].meta["val"].shape[-1:]
+            for w, b in zip(weight_inputs, bias_inputs)
+        )
 
     def int8_woq_fusion_pattern(inp, w1, w2, w3, s1, s2, s3):
         return ((inp @ w1) * s1, (inp @ w2) * s2, (inp @ w3) * s3)

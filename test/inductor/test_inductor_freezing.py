@@ -1084,6 +1084,28 @@ class OptimizeForInferenceTemplate(TestCase):
                 ref = mod(x)
                 self.assertEqual(torch.compile(mod)(x), ref)
 
+    @torch._inductor.config.patch({"cpp.enable_concat_linear": True})
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_horizontal_addmm_fusion_skips_unbacked_graph_inputs(self):
+        # The weights and biases are graph inputs, not frozen constants, and the
+        # weight width is unbacked. Matching them must not guard on that width.
+        class ThreeAddMM(torch.nn.Module):
+            def forward(self, x, ws, bs, width):
+                n = width.item()
+                torch._check(n >= 1)
+                torch._check(n <= 16)
+                return tuple(aten.addmm(b, x, w[:, :n]) for b, w in zip(bs, ws))
+
+        mod = ThreeAddMM().eval()
+        inputs = (
+            torch.randn(8, 64, device=self.device),
+            [torch.randn(64, 16, device=self.device) for _ in range(3)],
+            [torch.randn(1, device=self.device) for _ in range(3)],
+            torch.tensor(5),
+        )
+        with torch.no_grad():
+            self.assertEqual(torch.compile(mod, fullgraph=True)(*inputs), mod(*inputs))
+
     @torch._inductor.config.patch(
         layout_optimization=True, force_layout_optimization=True
     )
