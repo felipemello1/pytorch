@@ -3590,9 +3590,6 @@ class TestPerKernelMaxXblock(TestCase):
     def test_enforce_max_xblock_cached_autotune_and_coordesc(self):
         """Enforce max_xblock across cached_autotune, pinned KERNEL_CONFIGS,
         autotune_lookup_table, min_xblock conflict, and CoordescTuner."""
-        from torch._inductor.heuristics.triton_codegen.pointwise import (
-            PointwiseHeuristic,
-        )
         from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
         from torch._inductor.runtime.hints import (
             DeviceProperties,
@@ -3603,7 +3600,6 @@ class TestPerKernelMaxXblock(TestCase):
             _enforce_max_xblock,
             cached_autotune,
             Config,
-            triton_config,
         )
 
         # 1. Helper filters and clamps without mutating caller configs.
@@ -3711,12 +3707,96 @@ class TestPerKernelMaxXblock(TestCase):
         )
         self.assertEqual(cd.get_config_max("x"), 1024)
 
-        # 4. Guard default CUDA PointwiseHeuristic ceilings against future drift.
-        pw = PointwiseHeuristic()
-        c1d = pw.get_configs({"x": 1 << 24}, 1024, triton_config, [])
-        self.assertLessEqual(max(c.kwargs["XBLOCK"] for c in c1d), 1024)
-        c2d = pw.get_configs({"y": 2, "x": 65536}, 1024, triton_config, [])
-        self.assertLessEqual(max(c.kwargs["XBLOCK"] for c in c2d), 2048)
+    def test_cuda_xblock_ceilings_match_heuristics(self):
+        """Each CUDA_XBLOCK_CEILINGS entry is the largest XBLOCK its heuristic picks."""
+        from torch._inductor.codegen.triton import CUDA_XBLOCK_CEILINGS
+        from torch._inductor.heuristics.triton_codegen.pointwise import (
+            PointwiseHeuristic,
+        )
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+
+        pointwise = PointwiseHeuristic()
+        reduction = ReductionHeuristic()
+        triton_meta = {
+            "device": DeviceProperties(
+                type="cuda",
+                index=0,
+                multi_processor_count=132,
+                cc=90,
+                major=9,
+                regs_per_multiprocessor=65536,
+                max_threads_per_multi_processor=2048,
+                max_threads_per_block=1024,
+                warp_size=32,
+            )
+        }
+        ceilings = dict.fromkeys(CUDA_XBLOCK_CEILINGS, 0)
+
+        def record(kind, configs):
+            xblock = max(c.kwargs.get("XBLOCK", 1) for c in configs)
+            ceilings[kind] = max(ceilings[kind], xblock)
+
+        reduction_hints = (
+            ReductionHint.INNER,
+            ReductionHint.OUTER,
+            ReductionHint.OUTER_TINY,
+            ReductionHint.DEFAULT,
+        )
+        for max_autotune in (False, True):
+            for x in (1 << 10, 1 << 16, 1 << 24):
+                pointwise_meta = {"max_autotune_pointwise": max_autotune}
+                for kind, size_hints in (
+                    ("pointwise_1d", {"x": x}),
+                    ("pointwise_2d", {"y": 2, "x": x}),
+                    ("pointwise_3d", {"z0_": 2, "y": 2, "x": x}),
+                ):
+                    configs = pointwise.get_configs(
+                        size_hints,
+                        1024,
+                        triton_config,
+                        [],
+                        inductor_meta=pointwise_meta,
+                    )
+                    record(kind, configs)
+
+                for rnumel in (1, 2, 16, 4096):
+                    for reduction_hint in reduction_hints:
+                        meta = {
+                            "reduction_hint": reduction_hint,
+                            "max_autotune_reduction": max_autotune,
+                            "num_load": 2,
+                            "num_reduction": 1,
+                        }
+                        configs = reduction.get_configs(
+                            size_hints={"x": x, "r0_": rnumel},
+                            inductor_meta=meta,
+                            triton_meta=triton_meta,
+                        )
+                        record("looped_reduction", configs)
+
+                        # A y tree only appears under config.triton.tile_reductions.
+                        tiling_scores = {"y": 1.0, "x": 1000.0, "r0_": 1.0}
+                        configs = reduction.get_configs(
+                            size_hints={"y": 2, "x": x, "r0_": rnumel},
+                            inductor_meta=meta | {"tiling_scores": tiling_scores},
+                            triton_meta=triton_meta,
+                        )
+                        record("tiled_looped_reduction", configs)
+
+                        configs = reduction.get_persistent_configs(
+                            size_hints={"x": x, "r0_": rnumel},
+                            reduction_hint=reduction_hint,
+                            inductor_meta={"max_autotune_reduction": max_autotune},
+                            triton_meta=triton_meta,
+                        )
+                        if rnumel >= 4:
+                            record("persistent_reduction", configs)
+                        else:
+                            record("persistent_reduction_small_rnumel", configs)
+
+        self.assertEqual(ceilings, CUDA_XBLOCK_CEILINGS)
 
     @skipIfRocm
     @requires_gpu_with_enough_memory(2 * 1024**3)
@@ -3810,6 +3890,17 @@ class TestPerKernelMaxXblock(TestCase):
         code_o = "\n".join(codes_o)
         self.assertNotIn("max_xblock", code_o)
         self.assertIn("xmask = xindex < xnumel", code_o)
+
+        # 6. Split scan (XBLOCK fixed at 1) with xnumel=1024 sets no max_xblock.
+        torch._dynamo.reset()
+        xs = torch.randn(4096, 1024, device="cuda", dtype=torch.float32)
+        out_s, codes_s = run_and_get_code(
+            torch.compile(lambda t: t.cumsum(0), fullgraph=True), xs
+        )
+        self.assertEqual(out_s, xs.cumsum(0), atol=1e-3, rtol=1e-3)
+        code_s = "\n".join(codes_s)
+        self.assertIn("SplitScanGrid", code_s)
+        self.assertNotIn("max_xblock", code_s)
 
 
 if __name__ == "__main__":

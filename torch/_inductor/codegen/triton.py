@@ -185,6 +185,22 @@ async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
 
+# Largest XBLOCK the default CUDA heuristics (heuristics/triton_codegen/) pick for
+# each kernel kind, with outer size hints >= 2. `TritonKernel._max_xblock` never
+# caps XBLOCK below these.
+CUDA_XBLOCK_CEILINGS = {
+    "pointwise_1d": 1024,
+    # y hint 2: the 64x64 config grows XBLOCK to 2048.
+    "pointwise_2d": 2048,
+    "pointwise_3d": 1024,
+    "looped_reduction": 512,
+    # Looped reductions with a y tree (config.triton.tile_reductions).
+    "tiled_looped_reduction": 1024,
+    "persistent_reduction": 128,
+    # rnumel < 4 or unknown: the tiny config uses XBLOCK = 2 * (256 // rnumel).
+    "persistent_reduction_small_rnumel": 512,
+}
+
 
 def get_triton_reduction_function(reduction_type):
     use_helper = reduction_type in ("any", "max", "min", "prod", "fmax")
@@ -8961,10 +8977,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """Per-kernel XBLOCK cap (< TRITON_MAX_BLOCK["X"]) enabling constant xmask on CUDA.
 
         Computed and frozen during TritonKernel.__init__ (when codegen_range_tree calls
-        _has_constant_mask). Floors match CUDA default heuristic ceilings:
-          - 1D/3D pointwise (pointwise.py): 1024; 2D pointwise (y_hint=2 growth): 2048
-          - looped/cooperative reductions (reduction.py): 512
-          - persistent reductions (ReductionHeuristic.get_persistent_configs): 128 when rnumel >= 4 else 512
+        _has_constant_mask). The smallest cap for each kernel kind is its entry in
+        CUDA_XBLOCK_CEILINGS.
         """
         if (
             self.fixed_config
@@ -8980,12 +8994,20 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if device is None or device.type != "cuda" or torch.version.hip is not None:
             return None
         xtree = next((t for t in self.range_trees if t.prefix == "x"), None)
-        if xtree is None or not xtree.supports_constant_mask():
+        # The cap applies only when XBLOCK tiles x on grid axis 0.
+        # Split scan puts x on grid axis 1 with no tensor dim (XBLOCK is 1).
+        if (
+            xtree is None
+            or xtree.tensor_dim is None
+            or xtree.grid_dim != 0
+            or not xtree.supports_constant_mask()
+        ):
             return None
         sizevars = V.graph.sizevars
         global_max = get_max_block("x", TRITON_MAX_BLOCK)
         if sizevars.statically_known_multiple_of(xtree.numel, global_max):
             return None
+        num_pointwise_trees = sum(not t.is_reduction for t in self.range_trees)
         if self.features.is_reduction():
             if self.add_persistent_rblock:
                 return None
@@ -8994,12 +9016,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 for tree in self.range_trees:
                     if tree.is_reduction:
                         rnumel *= tree.numel
-                min_cap = 128 if sizevars.statically_known_geq(rnumel, 4) else 512
+                if sizevars.statically_known_geq(rnumel, 4):
+                    kind = "persistent_reduction"
+                else:
+                    kind = "persistent_reduction_small_rnumel"
+            elif num_pointwise_trees > 1:
+                kind = "tiled_looped_reduction"
             else:
-                min_cap = 512
+                kind = "looped_reduction"
+        elif num_pointwise_trees == 1:
+            kind = "pointwise_1d"
+        elif num_pointwise_trees == 2:
+            kind = "pointwise_2d"
         else:
-            has_y = any(t.prefix == "y" for t in self.range_trees)
-            min_cap = 2048 if has_y else 1024
+            kind = "pointwise_3d"
+        min_cap = CUDA_XBLOCK_CEILINGS[kind]
 
         cap = global_max // 2
         while cap >= min_cap:
