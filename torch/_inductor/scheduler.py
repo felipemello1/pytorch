@@ -505,8 +505,8 @@ class MixOrderReduction:
         """
         Check whether we can fuse two reductions with mix loop orders.
         """
-        # Mix-order fusion gates on batch size (nrow thresholds below), breaking
-        # per-sample batch invariance under config.batch_invariant.
+        # Both fusion eligibility and the fused kernel's split size/warp config
+        # depend on the row count, breaking per-sample invariance under batch_invariant.
         if not config.triton.mix_order_reduction or config.batch_invariant:
             return False
         if _has_grid_split(node1) or _has_grid_split(node2):

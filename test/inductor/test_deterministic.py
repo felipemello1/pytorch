@@ -13,7 +13,7 @@ import torch._inductor.config as inductor_config
 from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache
+from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -253,65 +253,49 @@ class DeterministicTest(TestCase):
     @inductor_config.patch(
         {
             "batch_invariant": True,
-            "deterministic": True,
             "triton.mix_order_reduction": True,
         }
     )
-    def test_mix_order_reduction_batch_invariance(self):
-        # MixOrderReduction.can_fuse gates fusion on batch size (nrow >= 4096
-        # and nrow * ncol >= 5 * 2**20 elements), which would switch num_warps
-        # and XBLOCK across batch sizes and break per-sample dx batch
-        # invariance in RMSNorm backward.
-        from torch._inductor.utils import run_and_get_code
-
+    @parametrize("dynamic", [True, False])
+    def test_mix_order_reduction_batch_invariance(self, dynamic):
+        # MixOrderReduction.can_fuse is disabled under batch_invariant so
+        # RMSNorm backward never emits MixOrderReductionGrid and matches bitwise
+        # between large and small batches.
         torch.manual_seed(42)
-        w = torch.randn(128, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
-        qkv = torch.randn(2048, 48 * 128, device=GPU_TYPE, dtype=torch.bfloat16)
-        gq = torch.randn(2048, 32, 128, device=GPU_TYPE, dtype=torch.bfloat16)
-
-        def fn(x, wt):
-            q = x[:, : 32 * 128].view(-1, 32, 128)
-            return (
-                torch.nn.functional.rms_norm(q, (128,), (wt + 1.0).to(q.dtype), 1e-5)
-                * 1.15
-            )
-
-        # Dynamic-T (large vs small batch) and static-T (large vs small batch)
-        # must match bitwise and never emit MixOrderReductionGrid.
-        torch._dynamo.reset()
-        cf_dyn = torch.compile(fn, fullgraph=True)
-        x1 = qkv.clone().requires_grad_(True)
-        torch._dynamo.mark_dynamic(x1, 0)
-        (dx1,), codes = run_and_get_code(
-            lambda: torch.autograd.grad(cf_dyn(x1, w), (x1,), (gq,))
+        weight = torch.randn(
+            128, device=GPU_TYPE, dtype=torch.float32, requires_grad=True
         )
-        self.assertFalse(any("MixOrderReductionGrid" in c for c in codes))
+        x_full = torch.randn(2048, 32, 128, device=GPU_TYPE, dtype=torch.float32)
+        grad_out = torch.randn(2048, 32, 128, device=GPU_TYPE, dtype=torch.float32)
 
-        x2 = qkv[:16].contiguous().requires_grad_(True)
-        torch._dynamo.mark_dynamic(x2, 0)
-        (dx2,) = torch.autograd.grad(cf_dyn(x2, w), (x2,), (gq[:16].contiguous(),))
-        self.assertEqual(
-            dx2.view(torch.int16),
-            dx1[:16].view(torch.int16),
-            msg="dynamic-T RMSNorm bwd dx broke batch invariance",
-        )
+        def fn(x, weight):
+            return torch.nn.functional.rms_norm(x, (128,), weight, 1e-5)
 
         torch._dynamo.reset()
-        x1s = qkv.clone().requires_grad_(True)
-        (dx1s,) = torch.autograd.grad(
-            torch.compile(fn, fullgraph=True, dynamic=False)(x1s, w), (x1s,), (gq,)
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+
+        x_large = x_full.clone().requires_grad_(True)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x_large, 0)
+        (grad_large,), codes = run_and_get_code(
+            lambda: torch.autograd.grad(compiled(x_large, weight), (x_large,), (grad_out,))
         )
-        torch._dynamo.reset()
-        x2s = qkv[:16].contiguous().requires_grad_(True)
-        (dx2s,) = torch.autograd.grad(
-            torch.compile(fn, fullgraph=True, dynamic=False)(x2s, w),
-            (x2s,),
-            (gq[:16].contiguous(),),
+        self.assertFalse(any("MixOrderReductionGrid" in code for code in codes))
+
+        if not dynamic:
+            torch._dynamo.reset()
+            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+
+        x_small = x_full[:16].contiguous().requires_grad_(True)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x_small, 0)
+        (grad_small,) = torch.autograd.grad(
+            compiled(x_small, weight), (x_small,), (grad_out[:16].contiguous(),)
         )
         self.assertEqual(
-            dx2s.view(torch.int16),
-            dx1s[:16].view(torch.int16),
-            msg="static-T RMSNorm bwd dx broke batch invariance",
+            grad_small.view(torch.int32),
+            grad_large[:16].view(torch.int32),
+            msg=f"RMSNorm bwd dx broke batch invariance (dynamic={dynamic})",
         )
 
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180681")
