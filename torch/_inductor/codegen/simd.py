@@ -27,6 +27,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import CeilDiv, FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
 from ..._dynamo.utils import counters
@@ -3814,7 +3815,7 @@ class SIMDScheduling(BaseScheduling):
         return second_stages
 
     def _create_kernel_for_mix_order_reduction(
-        self, kernel_features, split_size, partials_to_first_stage: bool
+        self, kernel_features, split_size, partials_to_first_stage: bool = False
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3977,7 +3978,9 @@ class SIMDScheduling(BaseScheduling):
         )
         kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
         kernel = self._create_kernel_for_mix_order_reduction(
-            kernel_features, initial_split_size, bool(second_stages)
+            kernel_features,
+            initial_split_size,
+            partials_to_first_stage=bool(second_stages),
         )
 
         # rename intermediate reduction output to final reduction
@@ -4008,7 +4011,9 @@ class SIMDScheduling(BaseScheduling):
 
             def _bench(candidate_split_size):
                 candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size, bool(second_stages)
+                    kernel_features,
+                    candidate_split_size,
+                    partials_to_first_stage=bool(second_stages),
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
                 set_partial_layouts(candidate_split_size)
@@ -4020,10 +4025,13 @@ class SIMDScheduling(BaseScheduling):
                 ms, _ = self.benchmark_codegened_module(mod)
                 return ms
 
-            # Keep a second stage at 2+ partials per column (see second_stages above).
+            # Keep a second stage at 2+ partials per column (see second_stages above):
+            # stay below numel's upper bound. Without one, nsplit can't simplify to 1
+            # (1 partial at runtime is fine).
+            numel_upper = V.graph.sizevars.shape_env.bound_sympy(numel).upper
             max_split_size = (
-                last_power_of_2(int(numel) - 1)
-                if second_stages and isinstance(numel, (int, sympy.Integer))
+                last_power_of_2(int(numel_upper) - 1)
+                if second_stages and not is_infinite(numel_upper)
                 else None
             )
             kernel.rsplit_size = CoordescTuner.autotune_single_field(

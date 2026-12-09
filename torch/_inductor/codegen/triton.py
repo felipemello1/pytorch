@@ -3669,7 +3669,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._device_tma_buffers: OrderedSet[str] = OrderedSet()
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
-        # times the wrapper's finish of the partials (see
+        # times a finish of the partials (see
         # codegen_benchmark_post_call). Maps split-reduction intermediates to
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
@@ -8039,15 +8039,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self, result: IndentedBuffer, call_args: list[str], signature: list[Any]
     ) -> None:
         """Hook to emit code the benchmark times along with the kernel launch."""
-        # TODO: also time the second-stage kernels that sum partials stored to their
-        # first-stage buffers. Untimed, smaller split sizes look cheaper than they are,
-        # which can bias the split-size autotuning toward them. Timing them means
-        # compiling a second stage per candidate split size: a follow-up PR.
-        if (
-            self.mix_order_benchmark_rename is None
-            or self.mix_order_partials_to_first_stage
-        ):
+        if self.mix_order_benchmark_rename is None:
             return
+
+        if self.mix_order_partials_to_first_stage:
+            # Stand-in for the second stages, which are compiled only after the split
+            # size is picked: an ATen reduction of each [D, nsplit] first-stage buffer.
+            # TODO: time the compiled second stages, about 3x faster than this ATen
+            # reduction on GB300. That needs a second stage per candidate split size.
+            for partial_accum in self.saved_partial_accumulate:
+                idx = call_args.index(partial_accum.buffer_name)
+                result.writeline(f"args[{idx}].{partial_accum.reduction_type}(dim=1)")
+            return
+
         # Also time the wrapper's finish of the mix-order partials.
         idx = next(
             i for i, sig in enumerate(signature) if isinstance(sig, WorkspaceArg)

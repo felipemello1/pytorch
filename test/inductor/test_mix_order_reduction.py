@@ -473,17 +473,32 @@ class MixOrderReductionTest(TestBase):
             "triton.mix_order_reduction_autotune_split_size": True,
             # Raise instead of timing a failing benchmark module as inf.
             "triton.disallow_failing_autotune_kernels_TESTING_ONLY": True,
-            # A split column sum finishes in its second stage, not the wrapper.
-            "split_reductions": False,
         }
     )
+    @parametrize("split_reductions", (False, True))
     @parametrize("dtype", (torch.float, torch.bfloat16))
-    def test_split_size_autotune_times_finish(self, dtype):
-        """Split-size autotuning also times the wrapper's finish of the
-        partials, not just the kernel."""
+    def test_split_size_autotune_times_finish(self, dtype, split_reductions):
+        """Split-size autotuning also times the finish of the partials, not just the
+        kernel:
+
+            column sum not split -> the wrapper's .sum(dim=0) of each workspace slice
+            split column sum     -> .sum(dim=1) of each [D, nsplit] first-stage buffer,
+                                    in place of its second stage
+        """
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
         from torch._inductor.codegen.simd import SIMDScheduling
+
+        M, N = 32768, 768
+        device = torch.device(
+            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
+        )
+        if (
+            split_reductions
+            and V.choices.reduction_split_factor(device, M, N, inner_reduction=False)
+            == 1
+        ):
+            self.skipTest(f"The [{M}, {N}] column sum is not split on this device")
 
         sources = []
         generate = SIMDScheduling._generate_kernel_code_for_mix_order_reduction
@@ -497,21 +512,28 @@ class MixOrderReductionTest(TestBase):
         def f(x):
             return x.sum(dim=-1), x.sum(dim=0), (x * x).sum(dim=0)
 
-        x = torch.randn(32768, 768, dtype=dtype, device=GPU_TYPE)
-        with mock.patch.object(
-            SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+        x = torch.randn(M, N, dtype=dtype, device=GPU_TYPE)
+        with (
+            inductor_config.patch(split_reductions=split_reductions),
+            mock.patch.object(
+                SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+            ),
         ):
             self.check_numeric(f, (x,), tol=1e-3 if dtype == torch.float else 1e-2)
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertTrue(sources)
         for src in sources:
             call = src.split("def call(args):")[1].split("def benchmark_all_configs")[0]
-            # One finish per column partial, the second offset past the first.
+            # One finish per column partial.
             check = FileCheck().check(".run(")
             for i in range(2):
-                check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
-                if dtype != torch.float:
-                    check.check(f".to({dtype})")
+                if split_reductions:
+                    check.check("args[").check("].sum(dim=1)")
+                else:
+                    # The second workspace slice starts past the first.
+                    check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
+                    if dtype != torch.float:
+                        check.check(f".to({dtype})")
             check.run(call)
             # The finish must run, not just appear in the source.
             mod = PyCodeCache.load(src)
@@ -559,13 +581,15 @@ class MixOrderReductionTest(TestBase):
         self.assertIn("triton_red_", bwd_code)
         self.assertNotIn("triton_poi_", bwd_code)
 
+    @parametrize("dynamic", (False, True))
     @parametrize("pick_split_size", ("config", "autotune"))
-    def test_split_size_reaching_row_count(self, pick_split_size):
+    def test_split_size_reaching_row_count(self, pick_split_size, dynamic):
         """A column sum over 4096 rows compiles with any split size:
 
             split size 4096 from the config  -> 1 partial per column: the wrapper sums it
             tuner that prefers larger splits -> stops at 2048: the second stage sums 2
 
+        Dynamic rows in [2, 4096] get the same split sizes, from the rows' upper bound.
         The mocked tuner stands in for timings where larger splits win.
         """
         if not inductor_config.triton.mix_order_reduction:
@@ -581,6 +605,8 @@ class MixOrderReductionTest(TestBase):
             return x.sum(dim=-1), x.sum(dim=0).to(torch.bfloat16)
 
         x = torch.randn(4096, 2048, device=GPU_TYPE)
+        if dynamic:
+            torch._dynamo.mark_dynamic(x, 0, min=2, max=4096)
         with (
             inductor_config.patch(
                 {
@@ -590,14 +616,20 @@ class MixOrderReductionTest(TestBase):
                     "triton.mix_order_reduction_autotune_split_size": (
                         pick_split_size == "autotune"
                     ),
+                    # Strict mode needs 4096+ rows, which pins dynamic rows to 4096.
+                    "triton.mix_order_reduction_non_strict_mode": dynamic,
                 }
             ),
             mock.patch.object(
                 CoordescTuner, "autotune_single_field", staticmethod(prefer_largest)
             ),
         ):
-            self.check_numeric(f, (x,), tol=1e-2)
+            act, (code,) = utils.run_and_get_code(torch.compile(f), x)
+
+        self.assertTrue(same(f(x), act, tol=1e-2))
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        split_size = 4096 if pick_split_size == "config" else 2048
+        self.assertIn(f"'RSPLIT_SIZE': {split_size}", code)
 
     @parametrize("int64_indexing", (False, True))
     @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})
