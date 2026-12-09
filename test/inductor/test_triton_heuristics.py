@@ -3776,6 +3776,9 @@ class TestDynamicScalePersistentXblock(TestCase):
             fake_self._persistent_xblock_scale_candidate = types.MethodType(
                 CachingAutotuner._persistent_xblock_scale_candidate, fake_self
             )
+            fake_self._iter_persistent_xblock_candidates = types.MethodType(
+                CachingAutotuner._iter_persistent_xblock_candidates, fake_self
+            )
             return [
                 c.kwargs["XBLOCK"]
                 for c in CachingAutotuner._iter_rblock_scale_candidates(fake_self)
@@ -3898,12 +3901,54 @@ class TestDynamicScalePersistentXblock(TestCase):
             with self.subTest(case=name):
                 self.assertEqual(run_case(**kwargs), expected)
 
+    def test_persistent_xblock_scale_cascades_from_4_to_1(self):
+        props = self._cuda_device_props()
+        regs_by_xblock = {4: 104, 2: 80, 1: 48}
+        initial_cfg = triton.Config({"XBLOCK": 4}, num_warps=1, num_stages=1)
+        initial_result = types.SimpleNamespace(
+            config=initial_cfg,
+            kernel=types.SimpleNamespace(n_regs=regs_by_xblock[4], n_spills=0),
+        )
+        fake_self = types.SimpleNamespace(
+            autotune_cache_info={},
+            _could_rblock_scale=True,
+            heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+            device_props=props,
+            size_hints={"x": 262144, "r0_": 256},
+            inductor_meta={},
+            compile_results=[initial_result],
+            _ensure_kernel_loaded=lambda: None,
+            _make_launchers=lambda: None,
+        )
+        fake_self._persistent_xblock_scale_candidate = types.MethodType(
+            CachingAutotuner._persistent_xblock_scale_candidate, fake_self
+        )
+        fake_self._iter_persistent_xblock_candidates = types.MethodType(
+            CachingAutotuner._iter_persistent_xblock_candidates, fake_self
+        )
+        fake_self._iter_rblock_scale_candidates = types.MethodType(
+            CachingAutotuner._iter_rblock_scale_candidates, fake_self
+        )
+        fake_self._precompile_config = lambda cfg: types.SimpleNamespace(
+            config=cfg,
+            kernel=types.SimpleNamespace(
+                n_regs=regs_by_xblock[cfg.kwargs["XBLOCK"]], n_spills=0
+            ),
+        )
+
+        CachingAutotuner._dynamic_scale_rblock(fake_self)
+        self.assertEqual(
+            [res.config.kwargs["XBLOCK"] for res in fake_self.compile_results],
+            [4, 2, 1],
+        )
+
     @requires_cuda_and_triton
     @skipIfRocm
+    @unittest.skipIf(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+        "requires CUDA SM80+",
+    )
     def test_persistent_xblock_scaling_end_to_end(self):
-        if DeviceProperties.create(torch.device(GPU_TYPE)).major < 8:
-            self.skipTest("requires CUDA SM80+")
-
         def heavy_persistent(x):
             xf = x.float()
             m1 = xf.amax(dim=-1, keepdim=True)
@@ -3947,8 +3992,8 @@ class TestDynamicScalePersistentXblock(TestCase):
             torch._dynamo.reset()
             out = torch.compile(heavy_persistent)(x)
         ref = heavy_persistent(x)
-        for o, r in zip(out, ref):
-            self.assertEqual(o, r, atol=1e-4, rtol=1e-4)
+        for actual, expected in zip(out, ref):
+            self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
         self.assertIn(1, scaled_xblocks)
 
 
