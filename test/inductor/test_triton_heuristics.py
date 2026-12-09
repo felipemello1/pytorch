@@ -44,6 +44,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -1099,6 +1100,53 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(first_r0_block(ReductionHeuristic(), 10, 100), 1024)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 12, 120), 2048)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 9, 95), 2048)
+
+    @parametrize("backend,cc", [("cuda", 90), ("cuda", 103), ("hip", None)])
+    @parametrize(
+        "reduction_hint",
+        [ReductionHint.INNER, ReductionHint.OUTER, ReductionHint.DEFAULT],
+    )
+    def test_batch_invariant_reduction_config_ignores_fused_loads(
+        self, backend, cc, reduction_hint
+    ):
+        # A batch-1 graph can fuse more loads into a per-row kernel than a batch-N
+        # graph, so batch_invariant must pick one config for all of these kernels.
+        from torch._inductor.runtime.triton_heuristics import (
+            filter_reduction_configs_for_determinism,
+        )
+
+        if backend == "hip":
+            heuristic = ROCmReductionHeuristic()
+            device = self._fake_rocm_device_properties()
+        else:
+            heuristic = ReductionHeuristic()
+            device = self._fake_cuda_device_properties()._replace(major=cc // 10, cc=cc)
+
+        picked = set()
+        for x, num_load, add_persistent_rblock in [
+            (1, 8, True),
+            (7, 7, True),
+            (4096, 3, False),
+            (65536, 12, True),
+        ]:
+            inductor_meta = {
+                "batch_invariant": True,
+                "deterministic": True,
+                "reduction_hint": reduction_hint,
+                "num_load": num_load,
+                "num_reduction": 1,
+                "add_persistent_rblock": add_persistent_rblock,
+            }
+            configs = heuristic.get_configs(
+                size_hints={"x": x, "r0_": 8192},
+                inductor_meta=inductor_meta,
+                triton_meta={"device": device},
+            )
+            (config,) = filter_reduction_configs_for_determinism(inductor_meta, configs)
+            picked.add(
+                (config.kwargs["XBLOCK"], config.kwargs["R0_BLOCK"], config.num_warps)
+            )
+        self.assertEqual(len(picked), 1, picked)
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
