@@ -17,7 +17,13 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import override_lowering, run_and_get_code
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM80OrLater, tf32_on_and_off
-from torch.testing._internal.common_utils import IS_FBCODE, TEST_WITH_SLOW_GRADCHECK
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    IS_FBCODE,
+    parametrize,
+    subtest,
+    TEST_WITH_SLOW_GRADCHECK,
+)
 
 
 # Make the helper files in test/ importable
@@ -198,6 +204,39 @@ class ConvMultiFunctionalBN(torch.nn.Module):
         return tmp + tmp2
 
 
+class _UnalignedTwoMM(torch.nn.Module):
+    def __init__(self, k, n1, n2, dtype, device):
+        super().__init__()
+        self.w1 = torch.nn.Parameter(torch.randn(k, n1, device=device, dtype=dtype))
+        self.w2 = torch.nn.Parameter(torch.randn(k, n2, device=device, dtype=dtype))
+        # Consumes the second slice in a downstream matmul to verify its aligned offset.
+        self.up = torch.nn.Parameter(torch.randn(n2, k, device=device, dtype=dtype))
+
+    def forward(self, x):
+        first = x @ self.w1
+        second = x @ self.w2
+        return second @ self.up, first
+
+
+class _UnalignedThreeAddMM(torch.nn.Module):
+    def __init__(self, n1, n2, n3, dtype, device):
+        super().__init__()
+        self.w1 = torch.nn.Parameter(torch.randn(64, n1, device=device, dtype=dtype))
+        self.w2 = torch.nn.Parameter(torch.randn(64, n2, device=device, dtype=dtype))
+        self.w3 = torch.nn.Parameter(torch.randn(64, n3, device=device, dtype=dtype))
+        self.b1 = torch.nn.Parameter(torch.randn(n1, device=device, dtype=dtype))
+        self.b2 = torch.nn.Parameter(torch.randn(n2, device=device, dtype=dtype))
+        self.b3 = torch.nn.Parameter(torch.randn(n3, device=device, dtype=dtype))
+
+    def forward(self, x):
+        return (
+            aten.addmm(self.b1, x, self.w1),
+            aten.addmm(self.b2, x, self.w2),
+            aten.addmm(self.b3, x, self.w3),
+        )
+
+
+@instantiate_parametrized_tests
 class OptimizeForInferenceTemplate(TestCase):
     def test_mutation(self):
         class Mod(torch.nn.Module):
@@ -393,122 +432,92 @@ class OptimizeForInferenceTemplate(TestCase):
                 ).run(code[0])
                 self.assertEqual(out_eager, out)
 
-    def test_mm_concat_alignment_and_padding(self):
+    @parametrize(
+        "widths,k,shape_padding,expected_width,expect_no_triton,aligned_slice",
+        [
+            # (4, 32) with shape_padding=True -> reordered [32, 4], padded to 40, offset 0.
+            subtest(((4, 32), 64, True, 40, True, (32, 0)), name="aligned_and_padded"),
+            # shape_padding=False -> still reorders aligned slice to offset 0, skips pad.
+            subtest(((4, 32), 64, False, 36, False, (32, 0)), name="reordered_no_pad"),
+            # Small GEMM (2, 3) with aligned K=64 pads to 8 for Tensor Cores.
+            subtest(((2, 3), 64, True, 8, True, None), name="small_gemm_padded"),
+            # GEMV (0, 1) stays unpadded at width 1.
+            subtest(((0, 1), 64, True, 1, False, None), name="gemv_unpadded"),
+            # Small-K/N pointwise mm (k=4 < 5, total_n=2 < 5) stays unpadded at width 2.
+            subtest(((1, 1), 4, True, 2, False, None), name="small_pointwise_unpadded"),
+        ],
+    )
+    def test_mm_concat_alignment_and_padding(
+        self, widths, k, shape_padding, expected_width, expect_no_triton, aligned_slice
+    ):
         from torch._inductor.fx_passes.pad_mm import _pad_pass_measured
 
         if not _pad_pass_measured(torch.device(self.device)):
             self.skipTest("backend does not opt into pad_mm alignment")
 
-        class UnalignedTwoMM(torch.nn.Module):
-            def __init__(self, n1, n2, dtype, device):
-                super().__init__()
-                self.w1 = torch.nn.Parameter(
-                    torch.randn(64, n1, device=device, dtype=dtype)
-                )
-                self.w2 = torch.nn.Parameter(
-                    torch.randn(64, n2, device=device, dtype=dtype)
-                )
-                self.up = torch.nn.Parameter(
-                    torch.randn(n2, 64, device=device, dtype=dtype)
-                )
+        dtype = torch.bfloat16 if SM80OrLater else torch.float16
+        inp = torch.randn(16, k, device=self.device, dtype=dtype) * 0.1
+        mod = _UnalignedTwoMM(k, widths[0], widths[1], dtype, self.device)
 
-            def forward(self, x):
-                a = x @ self.w1
-                b = x @ self.w2
-                return b @ self.up, a
+        with config.patch({"shape_padding": shape_padding}), torch.no_grad():
+            reference = mod(inp)
+            output, code = run_and_get_code(torch.compile(mod), inp)
 
-        class UnalignedThreeAddMM(torch.nn.Module):
-            def __init__(self, n1, n2, n3, dtype, device):
-                super().__init__()
-                self.w1 = torch.nn.Parameter(
-                    torch.randn(64, n1, device=device, dtype=dtype)
-                )
-                self.w2 = torch.nn.Parameter(
-                    torch.randn(64, n2, device=device, dtype=dtype)
-                )
-                self.w3 = torch.nn.Parameter(
-                    torch.randn(64, n3, device=device, dtype=dtype)
-                )
-                self.b1 = torch.nn.Parameter(
-                    torch.randn(n1, device=device, dtype=dtype)
-                )
-                self.b2 = torch.nn.Parameter(
-                    torch.randn(n2, device=device, dtype=dtype)
-                )
-                self.b3 = torch.nn.Parameter(
-                    torch.randn(n3, device=device, dtype=dtype)
-                )
+        self.assertEqual(output, reference, rtol=2e-2, atol=2e-2)
+        self.assertEqual(output[0].shape, (16, k))
+        self.assertEqual(output[1].shape, (16, widths[0]))
 
-            def forward(self, x):
-                return (
-                    aten.addmm(self.b1, x, self.w1),
-                    aten.addmm(self.b2, x, self.w2),
-                    aten.addmm(self.b3, x, self.w3),
-                )
-
-        inp = torch.randn(16, 64, device=self.device, dtype=torch.bfloat16) * 0.1
-
-        # (4, 32) bf16 with shape_padding=True -> reordered [32, 4], padded to 40, offset 0 for 32.
-        mod = UnalignedTwoMM(4, 32, torch.bfloat16, self.device)
-        with torch._inductor.config.patch({"shape_padding": True}), torch.no_grad():
-            ref = mod(inp)
-            out, code = run_and_get_code(torch.compile(mod), inp)
-            self.assertEqual(out, ref, rtol=2e-2, atol=2e-2)
-            self.assertEqual(out[0].shape, (16, 64))
-            self.assertEqual(out[1].shape, (16, 4))
+        checker = FileCheck()
+        if expect_no_triton:
             # Zero runtime triton kernels proves weight padding constant-folded.
-            FileCheck().check_not("triton.jit").check("((16, 40), (40, 1)").check(
-                "reinterpret_tensor(buf"
-            ).check("(16, 32), (40, 1), 0)").run(code[0])
-
-        # With shape_padding=False -> still reorders aligned slice to offset 0, but skips padding.
-        torch._dynamo.reset()
-        mod_nopad = UnalignedTwoMM(4, 32, torch.bfloat16, self.device)
-        with torch._inductor.config.patch({"shape_padding": False}), torch.no_grad():
-            ref_np = mod_nopad(inp)
-            out_np, code_np = run_and_get_code(torch.compile(mod_nopad), inp)
-            self.assertEqual(out_np, ref_np, rtol=2e-2, atol=2e-2)
-            FileCheck().check("((16, 36), (36, 1)").check(
-                "reinterpret_tensor(buf"
-            ).check("(16, 32), (36, 1), 0)").run(code_np[0])
-
-        # 3-way addmm (3, 16, 16) bf16 -> reordered [16, 16, 3] and padded to 40; bias pad folds.
-        torch._dynamo.reset()
-        mod3 = UnalignedThreeAddMM(3, 16, 16, torch.bfloat16, self.device)
-        with torch._inductor.config.patch({"shape_padding": True}), torch.no_grad():
-            ref3 = mod3(inp)
-            out3, code3 = run_and_get_code(torch.compile(mod3), inp)
-            self.assertEqual(out3, ref3, rtol=2e-2, atol=2e-2)
-            self.assertEqual([t.shape for t in out3], [(16, 3), (16, 16), (16, 16)])
-            FileCheck().check_not("triton.jit").check("((16, 40), (40, 1)").run(
-                code3[0]
+            checker.check_not("triton.jit")
+        checker.check(f"((16, {expected_width}), ({expected_width}, 1)")
+        if aligned_slice is not None:
+            slice_width, slice_offset = aligned_slice
+            checker.check("reinterpret_tensor(buf").check(
+                f"(16, {slice_width}), ({expected_width}, 1), {slice_offset})"
             )
-            self.assertIn("(16, 16), (40, 1), 0)", code3[0])
-            self.assertIn("(16, 16), (40, 1), 16)", code3[0])
+        checker.run(code[0])
 
-        # (4, 32, 4) bf16 -> total 40 already aligned (pad=0), aligned 32 moves to offset 0.
-        torch._dynamo.reset()
-        mod3_zero_pad = UnalignedThreeAddMM(4, 32, 4, torch.bfloat16, self.device)
-        with torch._inductor.config.patch({"shape_padding": True}), torch.no_grad():
-            ref_zp = mod3_zero_pad(inp)
-            out_zp, code_zp = run_and_get_code(torch.compile(mod3_zero_pad), inp)
-            self.assertEqual(out_zp, ref_zp, rtol=2e-2, atol=2e-2)
-            self.assertEqual([t.shape for t in out_zp], [(16, 4), (16, 32), (16, 4)])
-            FileCheck().check("((16, 40), (40, 1)").check(
-                "reinterpret_tensor(buf"
-            ).check("(16, 32), (40, 1), 0)").run(code_zp[0])
+    @parametrize(
+        "widths,expected_width,aligned_slices,expect_no_triton",
+        [
+            # (3, 16, 16) -> reordered [16, 16, 3], padded to 40; weight and bias pad fold.
+            subtest(((3, 16, 16), 40, [(16, 0), (16, 16)], True), name="padded"),
+            # (4, 32, 4) -> total 40 already aligned (pad=0); aligned 32 moves to offset 0.
+            subtest(((4, 32, 4), 40, [(32, 0)], False), name="already_aligned"),
+        ],
+    )
+    def test_addmm_concat_alignment_and_padding(
+        self, widths, expected_width, aligned_slices, expect_no_triton
+    ):
+        from torch._inductor.fx_passes.pad_mm import _pad_pass_measured
 
-        # Tiny sums (1, 1) and zero-width (0, 1) bf16 stay unpadded (not bloated to 8).
-        for n1, n2, expected_w in ((1, 1, 2), (0, 1, 1)):
-            torch._dynamo.reset()
-            mod_tiny = UnalignedTwoMM(n1, n2, torch.bfloat16, self.device)
-            with torch._inductor.config.patch({"shape_padding": True}), torch.no_grad():
-                ref_t = mod_tiny(inp)
-                out_t, code_t = run_and_get_code(torch.compile(mod_tiny), inp)
-                self.assertEqual(out_t, ref_t, rtol=2e-2, atol=2e-2)
-                FileCheck().check(f"((16, {expected_w}), ({expected_w}, 1)").run(
-                    code_t[0]
-                )
+        if not _pad_pass_measured(torch.device(self.device)):
+            self.skipTest("backend does not opt into pad_mm alignment")
+
+        dtype = torch.bfloat16 if SM80OrLater else torch.float16
+        inp = torch.randn(16, 64, device=self.device, dtype=dtype) * 0.1
+        mod = _UnalignedThreeAddMM(*widths, dtype, self.device)
+
+        with config.patch({"shape_padding": True}), torch.no_grad():
+            reference = mod(inp)
+            output, code = run_and_get_code(torch.compile(mod), inp)
+
+        self.assertEqual(output, reference, rtol=2e-2, atol=2e-2)
+        self.assertEqual([t.shape for t in output], [(16, width) for width in widths])
+
+        checker = FileCheck()
+        if expect_no_triton:
+            checker.check_not("triton.jit")
+        checker.check(f"((16, {expected_width}), ({expected_width}, 1)")
+        checker.run(code[0])
+
+        for slice_width, slice_offset in aligned_slices:
+            self.assertIn(
+                f"(16, {slice_width}), ({expected_width}, 1), {slice_offset})",
+                code[0],
+            )
 
     def test_static_indices_cudagraph(self):
         if self.device != "cuda":

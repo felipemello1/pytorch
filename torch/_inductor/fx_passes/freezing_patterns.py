@@ -186,6 +186,7 @@ def addmm_patterns_init():
             bias_inputs = ["b1", "b2"]
             if "b3" in match.kwargs:
                 bias_inputs.append("b3")
+
             equal_shape_inputs.append(bias_inputs)
 
         for equal_shape_group in equal_shape_inputs:
@@ -200,7 +201,7 @@ def addmm_patterns_init():
 
         # The fused addmm concatenates the biases along dim 0, so each needs one entry
         # per output column. Broadcasting biases such as (1,) or (1, n) stay unfused.
-        # After the get_attr check: a graph input's symbolic shape would be guarded on.
+        # Runs after the get_attr check: comparing a graph input's unbacked width would add a guard.
         return all(
             match.kwargs[b].meta["val"].shape == match.kwargs[w].meta["val"].shape[-1:]
             for w, b in zip(weight_inputs, bias_inputs)
@@ -237,6 +238,9 @@ def addmm_patterns_init():
         Inputs passed check_concat_weights: weights are static (K, n_i) constants, biases (n_i,).
         """
         widths = [w.size(1) for w in weights]
+
+        # Reuse pad_mm's backend opt-in: compile-time weight alignment benefits
+        # every backend that opted into pad_mm without runtime benchmarking.
         align = (
             get_alignment_size_dtype(weights[0].dtype)
             if _pad_pass_measured(inp.device)
@@ -255,17 +259,24 @@ def addmm_patterns_init():
         ordered_weights = [weights[i] for i in order]
         ordered_widths = [widths[i] for i in order]
         total_n = sum(ordered_widths)
-        # Pad only when shape_padding is enabled and total width reaches alignment
-        # (avoids bloating tiny sums like 1 + 1 or 0 + 1 to 8).
+
+        # Skip padding for GEMV (total_n <= 1) and small-K/N mm lowered to pointwise
+        # (_use_small_mm_pointwise uses k < 5 and n < 5).
+        k = weights[0].size(0)
+        is_small_pointwise_mm = biases is None and k < 5 and total_n < 5
         pad = (
             (-total_n) % align
-            if align > 1 and config.shape_padding and total_n >= align
+            if align > 1
+            and config.shape_padding
+            and total_n > 1
+            and not is_small_pointwise_mm
             else 0
         )
 
         cat_w = torch.cat(ordered_weights, dim=1)
         if pad > 0:
             cat_w = aten.constant_pad_nd.default(cat_w, [0, pad])
+
         if biases is not None:
             cat_b = torch.cat([biases[i] for i in order])
             if pad > 0:
