@@ -161,7 +161,8 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
     """
 
     def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
-        # One config is only measured on CUDA: keep autotuning, with the ROCm configs.
+        # Large-xnumel sizing still applies, but keep autotuning all ROCm configs
+        # (single-config default is only measured on CUDA).
         return configs
 
     def _configs_1d(
@@ -232,7 +233,8 @@ class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
 
     def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
-        # One config is only measured on CUDA: keep autotuning, with the XPU configs.
+        # Large-xnumel sizing still applies, but keep autotuning all XPU configs
+        # (single-config default is only measured on CUDA).
         return configs
 
     def _configs_1d(

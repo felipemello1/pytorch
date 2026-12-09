@@ -542,25 +542,30 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
         self.assertEqual(configs[0].num_warps, 2)
 
+    def _cuda_pointwise_configs(self, size_hints, inductor_meta: InductorMeta):
+        device = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+        return pointwise(
+            size_hints,
+            triton_meta={"device": device},
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+
     @parametrize("autotune_pointwise", [False, True])
     def test_dynamic_xnumel_pointwise_configs_ignore_size_hint(
         self, autotune_pointwise
     ):
-        device = DeviceProperties(
-            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
-        )
-
         def configs(xnumel_hint, autotune, dynamic_xnumel):
             return [
                 triton_config_to_hashable(cfg)
-                for cfg in pointwise(
+                for cfg in self._cuda_pointwise_configs(
                     {"x": xnumel_hint},
-                    triton_meta={"device": device},
-                    inductor_meta={
+                    {
                         "autotune_pointwise": autotune,
                         "dynamic_xnumel": dynamic_xnumel,
                     },
-                    return_configs=True,
                 )
             ]
 
@@ -573,19 +578,10 @@ class TestTritonHeuristics(TestCase):
             )
 
     def test_dynamic_xnumel_hinted_max_autotune_and_2d_pointwise_configs(self):
-        device = DeviceProperties(
-            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
-        )
-
         def configs(size_hints, inductor_meta: InductorMeta):
             return [
                 (cfg.kwargs, cfg.num_warps)
-                for cfg in pointwise(
-                    size_hints,
-                    triton_meta={"device": device},
-                    inductor_meta=inductor_meta,
-                    return_configs=True,
-                )
+                for cfg in self._cuda_pointwise_configs(size_hints, inductor_meta)
             ]
 
         # A bucketize kernel keeps its one-element-per-thread config: 256 elements, 8 warps.
@@ -615,19 +611,10 @@ class TestTritonHeuristics(TestCase):
         )
 
     def test_dynamic_xnumel_atomic_and_bounded_pointwise_configs(self):
-        device = DeviceProperties(
-            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
-        )
-
         def configs(inductor_meta: InductorMeta):
             return [
                 (cfg.kwargs["XBLOCK"], cfg.num_warps)
-                for cfg in pointwise(
-                    {"x": 8},
-                    triton_meta={"device": device},
-                    inductor_meta=inductor_meta,
-                    return_configs=True,
-                )
+                for cfg in self._cuda_pointwise_configs({"x": 8}, inductor_meta)
             ]
 
         # An atomic-add kernel keeps autotuning, over large-xnumel blocks.
@@ -699,6 +686,7 @@ class TestTritonHeuristics(TestCase):
                 triton_meta=triton_meta,
                 inductor_meta={"dynamic_xnumel": True},
             )(triton_poi_fused_sin_0)
+
         self.assertEqual(autotuner.size_hints, {"x": 64})
         self.assertEqual(
             [(cfg.kwargs, cfg.num_warps) for cfg in autotuner.configs],

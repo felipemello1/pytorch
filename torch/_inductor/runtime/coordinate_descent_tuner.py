@@ -107,6 +107,8 @@ class CoordescTuner:
     def get_config_max(self, prefix: str) -> int:
         max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
         size_hint = self.size_hints.get(prefix) if self.size_hints is not None else None
+        if size_hint is None:
+            return max_block
 
         # A dynamic xnumel's hint is one sample size: cap a 1D kernel's XBLOCK at the
         # xnumel's upper bound instead.
@@ -119,8 +121,6 @@ class CoordescTuner:
         if is_dynamic_1d_xblock:
             xnumel_upper_bound = self.inductor_meta.get("xnumel_upper_bound", max_block)
             size_hint = max(size_hint, next_power_of_2(xnumel_upper_bound))
-        if size_hint is None:
-            return max_block
         return min(max_block, size_hint)
 
     def get_warpsmax(self):

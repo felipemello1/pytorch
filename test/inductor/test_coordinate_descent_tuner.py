@@ -165,6 +165,10 @@ class TestCoordinateDescentTuner(TestCase):
             config_max({"x": 64}, dynamic_xnumel=True, xnumel_upper_bound=200), 256
         )
         self.assertEqual(config_max({"x": 64, "y": 64}, dynamic_xnumel=True), 64)
+        # Missing "x" size hint must fall back to max_block rather than crashing.
+        self.assertEqual(
+            config_max({"r0_": 64}, dynamic_xnumel=True), TRITON_MAX_BLOCK["X"]
+        )
 
     def test_y_grid_overflow_without_z(self):
         tuner = CoordescTuner(size_hints={"x": 16, "y": 65536})

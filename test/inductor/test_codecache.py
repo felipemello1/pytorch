@@ -107,6 +107,7 @@ from torch.testing._internal.common_utils import (
     skipIfWindowsXPU,
 )
 from torch.testing._internal.inductor_utils import (
+    dynamic_1d_pointwise_skips_autotune,
     GPU_TYPE,
     HAS_GPU,
     HAS_MULTIGPU,
@@ -1325,9 +1326,7 @@ class TestFxGraphCache(TestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        # On CUDA, a 1D pointwise kernel with a dynamic xnumel has one config: nothing
-        # to autotune (PointwiseHeuristic._dynamic_1d_configs).
-        skips_autotune = dynamic and device == "cuda" and torch.version.hip is None
+        skips_autotune = dynamic_1d_pointwise_skips_autotune(device, dynamic)
         autotune_expect = 1 if device == GPU_TYPE and not skips_autotune else 0
 
         self.assertEqual(len(cache_info.inductor_artifacts), 1)
@@ -1429,9 +1428,7 @@ class TestFxGraphCache(TestCase):
 
         artifact_bytes, cache_info = artifacts
 
-        # On CUDA, a 1D pointwise kernel with a dynamic xnumel has one config: nothing
-        # to autotune (PointwiseHeuristic._dynamic_1d_configs).
-        skips_autotune = dynamic and device == "cuda" and torch.version.hip is None
+        skips_autotune = dynamic_1d_pointwise_skips_autotune(device, dynamic)
         autotune_expect = 2 if device == GPU_TYPE and not skips_autotune else 0
         self.assertEqual(len(cache_info.inductor_artifacts), 2)
         self.assertEqual(len(cache_info.autotune_artifacts), autotune_expect)
