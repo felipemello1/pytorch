@@ -478,10 +478,30 @@ class TestSplitCatAtenNormalizationPasses(TestCase):
 
 
 class TestSimplifyUniformSplitCat(TestCase):
-    def test_simplify_uniform_split_cat_cpu_and_edges(self):
-        """Verify split/slice->cat rewrite on CPU (incl. strides, channels_last,
-        chains, backward, dynamic dims, and negative controls)."""
+    def test_simplify_uniform_split_cat_cpu_same_dim_only(self):
         x = torch.randn(2, 64, 32, dtype=torch.bfloat16)
+
+        def same_dim(t):
+            return torch.cat(t.split(8, dim=1)[1:5], dim=1)
+
+        def cross_dim(t):
+            return torch.cat(t.split(8, dim=1), dim=0)
+
+        # On CPU only the same-dim slice + clone rewrite runs.
+        for fn, expected_count in ((same_dim, 1), (cross_dim, 0)):
+            torch._dynamo.reset()
+            counters.clear()
+            out = torch.compile(fn, fullgraph=True)(x)
+            self.assertEqual(out, fn(x), atol=0, rtol=0)
+            self.assertEqual(
+                counters["inductor"]["simplify_uniform_split_cat"], expected_count
+            )
+
+    @requires_gpu_and_triton
+    def test_simplify_uniform_split_cat_gpu_and_edges(self):
+        """Verify split/slice->cat rewrite (incl. strides, channels_last, chains,
+        backward, dynamic and unbacked dims, and negative controls)."""
+        x = torch.randn(2, 64, 32, dtype=torch.bfloat16, device=GPU_TYPE)
 
         def cross_dim(t):
             return torch.cat(t.split(8, dim=1), dim=0)
@@ -516,7 +536,8 @@ class TestSimplifyUniformSplitCat(TestCase):
             counters.clear()
             ref = fn(x)
             out = torch.compile(fn, fullgraph=True)(x)
-            self.assertEqual(out, ref)
+            self.assertEqual(out, ref, atol=0, rtol=0)
+            self.assertEqual(out.stride(), ref.stride())
             self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
         # Chained split-cats must match twice.
@@ -532,6 +553,7 @@ class TestSimplifyUniformSplitCat(TestCase):
         # Backward (exercises decomposed aten.slice.Tensor chains too).
         xb = x.float().clone().requires_grad_(True)
         xr = x.float().clone().requires_grad_(True)
+        torch._dynamo.mark_dynamic(xb, 0)
         torch._dynamo.reset()
         counters.clear()
         torch.compile(cross_dim, fullgraph=True)(xb).sum().backward()
@@ -571,31 +593,37 @@ class TestSimplifyUniformSplitCat(TestCase):
         stride_cases = [
             (
                 fn_same_view,
-                torch.randn(32, 64, 2, dtype=torch.bfloat16).permute(2, 1, 0),
+                torch.randn(32, 64, 2, dtype=torch.bfloat16, device=GPU_TYPE).permute(
+                    2, 1, 0
+                ),
             ),
             (
                 fn_cross1_view,
-                torch.randn(32, 64, 1, dtype=torch.bfloat16).permute(2, 1, 0),
+                torch.randn(32, 64, 1, dtype=torch.bfloat16, device=GPU_TYPE).permute(
+                    2, 1, 0
+                ),
             ),
             (
                 fn_cl_view,
-                torch.randn(2, 16, 4, 4, dtype=torch.bfloat16).to(
+                torch.randn(2, 16, 4, 4, dtype=torch.bfloat16, device=GPU_TYPE).to(
                     memory_format=torch.channels_last
                 ),
             ),
             (
                 fn_cl_view,
-                torch.randn(2, 16, 1, 1, dtype=torch.bfloat16).to(
+                torch.randn(2, 16, 1, 1, dtype=torch.bfloat16, device=GPU_TYPE).to(
                     memory_format=torch.channels_last
                 ),
             ),
             (
                 fn_cl_c1_view,
-                torch.randn(2, 4, 6, 4).to(memory_format=torch.channels_last),
+                torch.randn(2, 4, 6, 4, device=GPU_TYPE).to(
+                    memory_format=torch.channels_last
+                ),
             ),
             (
                 fn_cl3d_view,
-                torch.randn(2, 16, 1, 1, 1, dtype=torch.bfloat16).to(
+                torch.randn(2, 16, 1, 1, 1, dtype=torch.bfloat16, device=GPU_TYPE).to(
                     memory_format=torch.channels_last_3d
                 ),
             ),
@@ -610,7 +638,7 @@ class TestSimplifyUniformSplitCat(TestCase):
             self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
         # Negative split dim and 4D non-adjacent (split_dim=-1, cat_dim=0).
-        x4d = torch.randn(2, 3, 4, 16, dtype=torch.bfloat16)
+        x4d = torch.randn(2, 3, 4, 16, dtype=torch.bfloat16, device=GPU_TYPE)
 
         def non_adj_neg(t):
             return torch.cat(t.split(4, dim=-1), dim=0)
@@ -618,28 +646,65 @@ class TestSimplifyUniformSplitCat(TestCase):
         torch._dynamo.reset()
         counters.clear()
         self.assertEqual(
-            torch.compile(non_adj_neg, fullgraph=True)(x4d), non_adj_neg(x4d)
+            torch.compile(non_adj_neg, fullgraph=True)(x4d),
+            non_adj_neg(x4d),
+            atol=0,
+            rtol=0,
         )
         self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
-        # Dynamic single outer dim fires; two dynamic dims safely bail.
-        xd = torch.randn(4, 64, 32, dtype=torch.bfloat16)
+        # One or two dynamic dims, and dynamic=True on 3D and channels_last 4D, fire.
+        xd = torch.randn(4, 64, 32, dtype=torch.bfloat16, device=GPU_TYPE)
         torch._dynamo.mark_dynamic(xd, 0)
         torch._dynamo.reset()
         counters.clear()
         self.assertEqual(torch.compile(cross_dim, fullgraph=True)(xd), cross_dim(xd))
         self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
-        xd2 = torch.randn(4, 64, 32, dtype=torch.bfloat16)
+        xd2 = torch.randn(4, 64, 32, dtype=torch.bfloat16, device=GPU_TYPE)
         torch._dynamo.mark_dynamic(xd2, 0)
         torch._dynamo.mark_dynamic(xd2, 2)
         torch._dynamo.reset()
         counters.clear()
         self.assertEqual(torch.compile(cross_dim, fullgraph=True)(xd2), cross_dim(xd2))
-        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 0)
+        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
+
+        def cross_dim_cl(t):
+            return torch.cat(t.split(4, dim=1), dim=0)
+
+        for fn, shapes, memory_format in (
+            (cross_dim, ((4, 64, 32), (6, 64, 20)), torch.contiguous_format),
+            (cross_dim_cl, ((2, 16, 4, 4), (3, 16, 5, 6)), torch.channels_last),
+        ):
+            torch._dynamo.reset()
+            counters.clear()
+            compiled = torch.compile(fn, dynamic=True, fullgraph=True)
+            for shape in shapes:
+                xs = torch.randn(*shape, dtype=torch.bfloat16, device=GPU_TYPE)
+                xs = xs.to(memory_format=memory_format)
+                out, ref = compiled(xs), fn(xs)
+                self.assertEqual(out, ref, atol=0, rtol=0)
+                self.assertEqual(out.stride(), ref.stride())
+            self.assertGreaterEqual(
+                counters["inductor"]["simplify_uniform_split_cat"], 1
+            )
+
+        # Unbacked outer dim from a data-dependent row selection.
+        def select_rows_then_cross_dim(t, mask):
+            rows = t.index_select(0, mask.nonzero().squeeze(1))
+            return torch.cat(rows.split(8, dim=1), dim=0)
+
+        xu = torch.randn(6, 64, 32, device=GPU_TYPE)
+        mask = torch.tensor([1, 0, 1, 1, 0, 1], dtype=torch.bool, device=GPU_TYPE)
+        torch._dynamo.reset()
+        counters.clear()
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            out = torch.compile(select_rows_then_cross_dim, fullgraph=True)(xu, mask)
+        self.assertEqual(out, select_rows_then_cross_dim(xu, mask), atol=0, rtol=0)
+        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
         # Aliasing safety when cat_dim size is 1.
-        x1 = torch.randn(1, 32, 16)
+        x1 = torch.randn(1, 32, 16, device=GPU_TYPE)
         x1_orig = x1.clone()
         torch._dynamo.reset()
         counters.clear()
@@ -672,12 +737,12 @@ class TestSimplifyUniformSplitCat(TestCase):
             self.assertEqual(out, ref)
             self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 0)
 
-        # Concrete zero-size dim safely bails on cross-dim.
-        x0 = torch.randn(0, 64, 32, dtype=torch.bfloat16)
+        # Concrete zero-size dim.
+        x0 = torch.randn(0, 64, 32, dtype=torch.bfloat16, device=GPU_TYPE)
         torch._dynamo.reset()
         counters.clear()
         self.assertEqual(torch.compile(cross_dim, fullgraph=True)(x0), cross_dim(x0))
-        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 0)
+        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
         # Direct FX test for kwarg step=2 / step=True rejection and split kwarg form.
         from torch._inductor.fx_passes.post_grad import simplify_uniform_split_cat_pass
@@ -685,17 +750,17 @@ class TestSimplifyUniformSplitCat(TestCase):
         for bad_step in (2, True):
             g = torch.fx.Graph()
             px = g.placeholder("x")
-            px.meta["val"] = torch.empty(2, 32, 16)
+            px.meta["val"] = torch.empty(2, 32, 16, device=GPU_TYPE)
             s0 = g.call_function(
                 torch.ops.aten.slice.Tensor, (px, 1, 0, 16), {"step": bad_step}
             )
-            s0.meta["val"] = torch.empty(2, 8, 16)
+            s0.meta["val"] = torch.empty(2, 8, 16, device=GPU_TYPE)
             s1 = g.call_function(
                 torch.ops.aten.slice.Tensor, (px, 1, 16, 32), {"step": bad_step}
             )
-            s1.meta["val"] = torch.empty(2, 8, 16)
+            s1.meta["val"] = torch.empty(2, 8, 16, device=GPU_TYPE)
             cat_n = g.call_function(torch.ops.aten.cat.default, ([s0, s1], 0))
-            cat_n.meta["val"] = torch.empty(4, 8, 16)
+            cat_n.meta["val"] = torch.empty(4, 8, 16, device=GPU_TYPE)
             g.output(cat_n)
             counters.clear()
             simplify_uniform_split_cat_pass(g)
@@ -706,19 +771,39 @@ class TestSimplifyUniformSplitCat(TestCase):
 
         g_kw = torch.fx.Graph()
         px_kw = g_kw.placeholder("x")
-        px_kw.meta["val"] = torch.empty(2, 16, 8)
+        px_kw.meta["val"] = torch.empty(2, 16, 8, device=GPU_TYPE)
         sp_kw = g_kw.call_function(
             torch.ops.aten.split.Tensor, (px_kw,), {"split_size": 8, "dim": 1}
         )
         gi0 = g_kw.call_function(operator.getitem, (sp_kw, 0))
-        gi0.meta["val"] = torch.empty(2, 8, 8)
+        gi0.meta["val"] = torch.empty(2, 8, 8, device=GPU_TYPE)
         gi1 = g_kw.call_function(operator.getitem, (sp_kw, 1))
-        gi1.meta["val"] = torch.empty(2, 8, 8)
+        gi1.meta["val"] = torch.empty(2, 8, 8, device=GPU_TYPE)
         cat_kw = g_kw.call_function(torch.ops.aten.cat.default, ([gi0, gi1], 0))
-        cat_kw.meta["val"] = torch.empty(4, 8, 8)
+        cat_kw.meta["val"] = torch.empty(4, 8, 8, device=GPU_TYPE)
         g_kw.output(cat_kw)
         counters.clear()
         simplify_uniform_split_cat_pass(g_kw)
+        self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
+
+        # Direct FX test for aten.slice.Tensor with dim omitted (defaults to 0).
+        g_nodim = torch.fx.Graph()
+        px_nodim = g_nodim.placeholder("x")
+        px_nodim.meta["val"] = torch.empty(16, 8, device=GPU_TYPE)
+        slices = []
+        for start in (0, 8):
+            sl = g_nodim.call_function(
+                torch.ops.aten.slice.Tensor,
+                (px_nodim,),
+                {"start": start, "end": start + 8},
+            )
+            sl.meta["val"] = torch.empty(8, 8, device=GPU_TYPE)
+            slices.append(sl)
+        cat_nodim = g_nodim.call_function(torch.ops.aten.cat.default, (slices, 1))
+        cat_nodim.meta["val"] = torch.empty(8, 16, device=GPU_TYPE)
+        g_nodim.output(cat_nodim)
+        counters.clear()
+        simplify_uniform_split_cat_pass(g_nodim)
         self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
     @requires_gpu_and_triton
@@ -739,13 +824,13 @@ class TestSimplifyUniformSplitCat(TestCase):
         self.assertEqual(out, ref)
         self.assertEqual(counters["inductor"]["simplify_uniform_split_cat"], 1)
 
-        # CPU split-cat + CPU ones copied into GPU buffer.
+        # CPU same-dim split-cat + CPU ones copied into GPU buffer.
         v_cpu = torch.randn(2, 64, 4)
-        gpu_dst = torch.empty(16, 8, 4, device=GPU_TYPE)
+        gpu_dst = torch.empty(2, 16, 4, device=GPU_TYPE)
 
         def cpu_split_cat_plus_ones(src_cpu, dst_gpu):
-            c = torch.cat(src_cpu.split(8, dim=1), dim=0)
-            added = c + torch.ones(16, 8, 4)
+            c = torch.cat(src_cpu.split(8, dim=1)[2:4], dim=1)
+            added = c + torch.ones(2, 16, 4)
             return dst_gpu.copy_(added)
 
         torch._dynamo.reset()

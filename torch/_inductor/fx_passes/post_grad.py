@@ -385,21 +385,14 @@ def respecialize_current_device_nodes(graph: torch.fx.Graph) -> None:
         graph.erase_node(node)
 
 
-def _resolve_reshape_shape(shape: Sequence[Any]) -> list[int] | None:
-    """Convert a shape sequence to concrete ints, using at most one -1 for a symbolic dim."""
-    out: list[int] = []
-    has_sym = False
-    for dim in shape:
-        if type(dim) is int:
-            if dim <= 0:
-                return None
-            out.append(dim)
-        elif not has_sym:
-            has_sym = True
-            out.append(-1)
-        else:
-            return None
-    return out
+def _size_arg(graph: torch.fx.Graph, src: torch.fx.Node, dim: int) -> Any:
+    """Return ``src``'s size at ``dim`` as an FX arg: an int, or an ``aten.sym_size.int`` node."""
+    size = src.meta["val"].shape[dim]
+    if type(size) is int:
+        return size
+    size_node = graph.call_function(aten.sym_size.int, (src, dim))
+    size_node.meta["val"] = size
+    return size_node
 
 
 def _cat_output_memory_format(val: torch.Tensor) -> torch.memory_format | None:
@@ -447,6 +440,8 @@ def _extract_uniform_slices(
     if first.target is aten.slice.Tensor:
         src = get_arg_value(first, 0, "self")
         raw_dim = get_arg_value(first, 1, "dim")
+        if raw_dim is None:
+            raw_dim = 0
         if not isinstance(src, torch.fx.Node) or type(raw_dim) is not int:
             return None
         src_val = src.meta.get("val")
@@ -468,6 +463,8 @@ def _extract_uniform_slices(
                 return None
             inp_src = get_arg_value(inp, 0, "self")
             inp_dim = get_arg_value(inp, 1, "dim")
+            if inp_dim is None:
+                inp_dim = 0
             step = get_arg_value(inp, 4, "step")
             if step is None:
                 step = 1
@@ -589,9 +586,14 @@ def _extract_uniform_slices(
 
 
 def simplify_uniform_split_cat_pass(graph: torch.fx.Graph) -> None:
-    """Rewrite cat over k contiguous equal-width slices of one tensor into
-    unflatten + permute + reshape + clone (or slice + clone when split_dim == cat_dim),
-    avoiding O(k) split/cat kernels."""
+    """Rewrite cat over k contiguous equal-width slices of one tensor as one copy.
+
+    Example, x of shape (2, 64, 32):
+        cat(x.split(8, dim=1), dim=0)            -> (16, 8, 32), GPU only
+            x.reshape(2, 8, 8, 32).permute(1, 0, 2, 3).reshape(16, 8, 32).clone()
+        cat(x.split(8, dim=1)[1:5], dim=1)       -> (2, 32, 32)
+            x[:, 8:40].clone()
+    """
     for node in list(graph.nodes):
         if node.target is not aten.cat.default:
             continue
@@ -618,46 +620,20 @@ def simplify_uniform_split_cat_pass(graph: torch.fx.Graph) -> None:
         if matched is None:
             continue
         src, split_dim, start_0, chunk_size, intermediates = matched
+
+        # Cross-dim only on GPU: on CPU the permuted copy can be slower than the cat
+        # lowering (0.31x for a transposed (2048, 7168) bf16 tensor split into 448 chunks).
+        # TODO: with a pointwise producer the CPU rewrite is ~1.8x faster than the cat
+        # lowering (k = 4 and 8). A CPU cost check could keep that case.
+        if split_dim != cat_dim and not is_gpu(cat_val.device.type):
+            continue
+
         num_chunks = len(cat_inputs)
         total = num_chunks * chunk_size
         src_val = src.meta["val"]
-
-        unflat_shape: list[int] | None = None
-        out_shape: list[int] | None = None
-        if split_dim != cat_dim:
-            unflat_raw = [
-                *src_val.shape[:split_dim],
-                num_chunks,
-                chunk_size,
-                *src_val.shape[split_dim + 1 :],
-            ]
-            unflat_shape = _resolve_reshape_shape(unflat_raw)
-            out_shape = _resolve_reshape_shape(cat_val.shape)
-            if unflat_shape is None or out_shape is None:
-                continue
-
         full_range = start_0 == 0 and statically_known_true(
             src_val.shape[split_dim] == total
         )
-        sub_val = (
-            src_val
-            if full_range
-            else aten.slice.Tensor(src_val, split_dim, start_0, start_0 + total)
-        )
-        if split_dim == cat_dim or unflat_shape is None or out_shape is None:
-            unflat_val = None
-            permuted_val = None
-            reshaped_val = None
-            perm = None
-            clone_in_val = sub_val
-        else:
-            unflat_val = aten.reshape.default(sub_val, unflat_shape)
-            axes = [i for i in range(ndim + 1) if i != split_dim]
-            perm = axes[:cat_dim] + [split_dim] + axes[cat_dim:]
-            permuted_val = aten.permute.default(unflat_val, perm)
-            reshaped_val = aten.reshape.default(permuted_val, out_shape)
-            clone_in_val = reshaped_val
-        res_val = aten.clone.default(clone_in_val, memory_format=mem_fmt)
 
         with graph.inserting_before(node):
             if full_range:
@@ -666,33 +642,60 @@ def simplify_uniform_split_cat_pass(graph: torch.fx.Graph) -> None:
                 sub = graph.call_function(
                     aten.slice.Tensor, (src, split_dim, start_0, start_0 + total)
                 )
-                sub.meta["val"] = sub_val
+                sub.meta["val"] = aten.slice.Tensor(
+                    src_val, split_dim, start_0, start_0 + total
+                )
 
-            if (
-                split_dim == cat_dim
-                or perm is None
-                or unflat_shape is None
-                or out_shape is None
-            ):
-                clone_in = sub
-            else:
+            clone_in = sub
+            if split_dim != cat_dim:
+                # (.., k * chunk, ..) -> (.., k, chunk, ..), then move k in front of
+                # cat_dim and merge the two. Symbolic sizes come from sym_size nodes.
+                sizes = [
+                    chunk_size if d == split_dim else _size_arg(graph, src, d)
+                    for d in range(ndim)
+                ]
+                unflat_shape = [*sizes[:split_dim], num_chunks, *sizes[split_dim:]]
                 unflat = graph.call_function(aten.reshape.default, (sub, unflat_shape))
-                unflat.meta["val"] = unflat_val
+                unflat.meta["val"] = aten.reshape.default(
+                    sub.meta["val"],
+                    [
+                        *src_val.shape[:split_dim],
+                        num_chunks,
+                        chunk_size,
+                        *src_val.shape[split_dim + 1 :],
+                    ],
+                )
 
+                axes = [i for i in range(ndim + 1) if i != split_dim]
+                perm = axes[:cat_dim] + [split_dim] + axes[cat_dim:]
                 permuted = graph.call_function(aten.permute.default, (unflat, perm))
-                permuted.meta["val"] = permuted_val
+                permuted.meta["val"] = aten.permute.default(unflat.meta["val"], perm)
 
-                reshaped = graph.call_function(
+                merged_size = sizes[cat_dim]
+                if isinstance(merged_size, torch.fx.Node):
+                    merged_size = graph.call_function(
+                        operator.mul, (merged_size, num_chunks)
+                    )
+                    merged_size.meta["val"] = cat_val.shape[cat_dim]
+                else:
+                    merged_size *= num_chunks
+                out_shape = [*sizes[:cat_dim], merged_size, *sizes[cat_dim + 1 :]]
+                clone_in = graph.call_function(
                     aten.reshape.default, (permuted, out_shape)
                 )
-                reshaped.meta["val"] = reshaped_val
-                clone_in = reshaped
+                clone_in.meta["val"] = aten.reshape.default(
+                    permuted.meta["val"], list(cat_val.shape)
+                )
 
+            # The clone lowering ignores memory_format. The meta strides keep graph
+            # outputs and stride-sensitive users matching aten.cat.
             res = graph.call_function(
                 aten.clone.default, (clone_in,), {"memory_format": mem_fmt}
             )
             res.meta.update(node.meta)
-            res.meta["val"] = res_val
+            res.meta["val"] = aten.clone.default(
+                clone_in.meta["val"], memory_format=mem_fmt
+            )
 
         node.replace_all_uses_with(res)
         graph.erase_node(node)
@@ -852,7 +855,7 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         move_constructors_to_gpu
     )
 
-    if config.pattern_matcher:
+    if config.pattern_matcher and config.simplify_uniform_split_cat:
         GraphTransformObserver(gm, "simplify_uniform_split_cat").apply_graph_pass(
             simplify_uniform_split_cat_pass
         )
