@@ -9488,12 +9488,15 @@ def register_foreach_inplace(aten_op, outplace_aten_op, outplace_op):
         targets = args[0]
         results = outplace_op(*args, **kwargs)
 
-        # Updates are written into targets in list order. An input that reads another
-        # entry's target, like x[0] + 1 in _foreach_mul_([x, y], x[0] + 1), would give
-        # y's update the new x. So compute all updates first, then copy each into place.
-        entry_by_target_name = {
-            target.maybe_get_name(): j for j, target in enumerate(targets)
-        }
+        # See Note [foreach in-place reads of another target] in reinplace.py.
+        # Compute all updates before writing any target when an input reads
+        # another entry's target buffer (including views sharing one buffer).
+        target_indices_by_name: dict[str, list[int]] = defaultdict(list)
+        for j, target in enumerate(targets):
+            target_name = target.maybe_get_name()
+            if target_name is not None:
+                target_indices_by_name[target_name].append(j)
+
         input_entries = []
         for value in (*args[1:], *kwargs.values()):
             if isinstance(value, (list, tuple)):
@@ -9505,7 +9508,7 @@ def register_foreach_inplace(aten_op, outplace_aten_op, outplace_op):
         reads_other_target = any(
             isinstance(entry, TensorBox)
             and any(
-                name in entry_by_target_name and entry_by_target_name[name] != i
+                any(j != i for j in target_indices_by_name.get(name, ()))
                 for name in entry.get_read_names()
             )
             for i, entry in input_entries
@@ -9518,8 +9521,8 @@ def register_foreach_inplace(aten_op, outplace_aten_op, outplace_op):
             ]
 
         mut_results = []
-        for arg, result in zip(args[0], results):
-            mut_results.append(mutate_to(arg, result, unsafe_alias=True))
+        for target, result in zip(targets, results):
+            mut_results.append(mutate_to(target, result, unsafe_alias=True))
 
         return mut_results
 

@@ -707,24 +707,47 @@ def _is_control_deps_ordering_only_use(
     return view in additional_deps and view not in pass_through
 
 
+# Note [foreach in-place reads of another target]
+# An in-place foreach op writes targets in list order, so an input that reads a
+# target written by another entry (or a partial view of its own target) must see
+# the old value. Two layers enforce this invariant:
+# 1. Here (`_foreach_input_aliases_other_target`): direct storage aliases stay
+#    functional so ATen fallback kernels (e.g. complex64) never alias inputs
+#    with mutated targets.
+# 2. `register_foreach_inplace` in `torch/_inductor/lowering.py`: lazy IR
+#    inputs reading another entry's target buffer (e.g. `x[0] + 1`) are
+#    realized across all entries before any target is mutated.
 def _foreach_input_aliases_other_target(
-    node: torch.fx.Node, mutated_args: Sequence[torch.fx.Node]
+    node: torch.fx.Node,
+    mutated_args: Sequence[torch.fx.Node],
+    mutated_arg: int | tuple[int, ...],
 ) -> bool:
-    """Whether an input of foreach `node` shares storage with a target, and is not
-    that same entry's target. In place, the op would read it after writing it:
+    """Whether a foreach input shares storage with another target or partial view.
+
+    Example:
 
         _foreach_mul([x, y], x[0])    -> True   (y's update reads x)
         _foreach_add([x, y], [y, x])  -> True
         _foreach_mul([x], x[0])       -> True   (x[0] is part of x)
         _foreach_mul([x, y], [x, y])  -> False  (each entry reads its own target)
     """
-    entry_by_target_storage = {
-        get_node_storage(arg): j for j, arg in enumerate(mutated_args)
-    }
-    for value in (*node.args, *node.kwargs.values()):
-        if value is mutated_args:
-            continue
+    target_indices_by_storage: dict[Any, list[int]] = defaultdict(list)
+    for j, arg in enumerate(mutated_args):
+        storage = get_node_storage(arg)
+        if storage is not None:
+            target_indices_by_storage[storage].append(j)
 
+    mutated_arg_indices = (
+        (mutated_arg,) if isinstance(mutated_arg, int) else mutated_arg
+    )
+    input_values = [
+        value
+        for arg_idx, value in enumerate(node.args)
+        if arg_idx not in mutated_arg_indices
+    ]
+    input_values.extend(node.kwargs.values())
+
+    for value in input_values:
         # A scalar tensor input is read by every entry.
         entries: Sequence[torch.fx.node.Argument] = (
             value if isinstance(value, (list, tuple)) else [value] * len(mutated_args)
@@ -734,14 +757,14 @@ def _foreach_input_aliases_other_target(
                 continue
 
             storage = get_node_storage(entry)
-            j = entry_by_target_storage.get(storage)
-            if storage is None or j is None:
+            if storage is None:
                 continue
 
-            if j != i or not _same_size_stride_and_storage_offset(
-                entry.meta["val"], mutated_args[j].meta["val"]
-            ):
-                return True
+            for j in target_indices_by_storage.get(storage, ()):
+                if j != i or not _same_size_stride_and_storage_offset(
+                    entry.meta["val"], mutated_args[j].meta["val"]
+                ):
+                    return True
     return False
 
 
@@ -1655,7 +1678,9 @@ def reinplace_inplaceable_ops_core(
 
             if (
                 can_rewire_results
-                and not _foreach_input_aliases_other_target(node, mutated_args)
+                and not _foreach_input_aliases_other_target(
+                    node, mutated_args, inplaceable_op.mutated_arg
+                )
                 and can_inplace(node, mutated_args)
             ):
                 for arg in mutated_args:

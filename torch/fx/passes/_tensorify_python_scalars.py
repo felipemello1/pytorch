@@ -575,6 +575,12 @@ def _tensorify_impl(
                         for entry, entry_out_dtype in zip(node.args[0], out_dtypes)
                     )
 
+                use_foreach_div_reciprocal = (
+                    is_foreach
+                    and replacement_op is torch.ops.aten._foreach_div.Tensor
+                    and any(v.device.type == "cuda" for v in out_val)
+                )
+
                 args: list[Any] = []
                 local_symbols: set[sympy.Symbol] = set()
                 transform = False
@@ -591,9 +597,14 @@ def _tensorify_impl(
                             break
 
                         transform = True
+                        scalar_compute_dtype = (
+                            torch.float64
+                            if use_foreach_div_reciprocal
+                            else compute_dtype
+                        )
                         try:
                             proxy = _tensorify_symfloat(
-                                a, compute_dtype, out_device, local_symbols
+                                a, scalar_compute_dtype, out_device, local_symbols
                             )
                         except NotImplementedError:
                             transform = False
@@ -616,9 +627,9 @@ def _tensorify_impl(
                     failed_tensorify_ops.add(str(node.target))
                     continue
 
-                # A CPU 0-d tensor works with entries on any device. Another one,
-                # e.g. from a CUDA `.item()`, only with entries on its device.
                 if transform and is_foreach:
+                    # A CPU 0-d tensor works with entries on any device; a device
+                    # 0-d tensor (e.g. CUDA `.item()`) only works on its own device.
                     scalar_device = args[1].node.meta["val"].device
                     if scalar_device.type != "cpu" and any(
                         v.device != scalar_device for v in out_val
@@ -626,43 +637,39 @@ def _tensorify_impl(
                         failed_tensorify_ops.add(str(node.target))
                         continue
 
-                # Eager CPU add rounds the scalar to a bf16/fp16 entry's dtype, but
-                # Inductor's CPU add of a 0-d fp32 tensor doesn't: the float specializes.
-                if (
-                    transform
-                    and replacement_op is torch.ops.aten._foreach_add.List
-                    and any(
+                    # Eager CPU add rounds the scalar to a bf16/fp16 entry's dtype,
+                    # but Inductor's CPU add of an fp32 0-d tensor does not.
+                    if replacement_op is torch.ops.aten._foreach_add.List and any(
                         v.device.type == "cpu"
                         and v.dtype in (torch.bfloat16, torch.float16)
                         for v in out_val
-                    )
-                ):
-                    failed_tensorify_ops.add(str(node.target))
-                    continue
+                    ):
+                        failed_tensorify_ops.add(str(node.target))
+                        continue
 
-                # `_foreach_add.List` takes one scalar tensor per list entry.
-                if transform and replacement_op is torch.ops.aten._foreach_add.List:
-                    args[1] = [args[1]] * len(args[0])
+                    # `_foreach_add.List` takes one scalar tensor per list entry.
+                    if replacement_op is torch.ops.aten._foreach_add.List:
+                        args[1] = [args[1]] * len(args[0])
 
-                # Eager CUDA `_foreach_div.Scalar` multiplies by the fp64 reciprocal
-                # (`scalar_reciprocal`). Lists with a non-CPU entry do the same, as
-                # Inductor's `div_prim` does for a constant divisor. CPU divides.
-                if (
-                    transform
-                    and replacement_op is torch.ops.aten._foreach_div.Tensor
-                    and any(v.device.type != "cpu" for v in out_val)
-                ):
-                    scalar_dtype = args[1].node.meta["val"].dtype
-                    args[1] = torch.ops.aten.reciprocal.default(
-                        _tensorify_symfloat(
-                            node.args[1], torch.float64, out_device, local_symbols
+                    # Eager CUDA `_foreach_div.Scalar` multiplies by the fp64
+                    # reciprocal (`scalar_reciprocal`); CPU and slow-path backends
+                    # (MPS/MTIA) divide via `_foreach_div.Tensor`.
+                    # TODO: per-element fp64 reciprocal slows low-fp64 GPUs on 2-7
+                    # distinct LR schedules (e.g. 1.51x slower on GB300 AdamW bf16)
+                    # until 0-d fp64 CPU scalar ops are hoisted out of GPU kernels.
+                    if use_foreach_div_reciprocal:
+                        args[1] = torch.ops.aten.reciprocal.default(args[1])
+                        target_scalar_dtype = (
+                            corresponding_real_dtype(compute_dtype)
+                            if compute_dtype.is_complex
+                            else compute_dtype
                         )
-                    )
-                    if scalar_dtype != torch.float64:
-                        args[1] = torch.ops.prims.convert_element_type.default(
-                            args[1], scalar_dtype
-                        )
-                    replacement_op = torch.ops.aten._foreach_mul.Tensor
+                        if target_scalar_dtype != torch.float64:
+                            args[1] = torch.ops.prims.convert_element_type.default(
+                                args[1], target_scalar_dtype
+                            )
+                        replacement_op = torch.ops.aten._foreach_mul.Tensor
+
                 lerp_proxy: MetaProxy | None = None
                 if (
                     transform

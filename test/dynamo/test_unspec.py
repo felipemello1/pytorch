@@ -26,9 +26,7 @@ from torch.testing._internal.common_device_type import (
     Capability,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyCPU,
     requires_capabilities,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     decorateIf,
@@ -1968,6 +1966,25 @@ else:
         guard_log = log_stream.getvalue()
         self.assertNotIn("unknown source", guard_log)
 
+    @parametrize("backend", ["inductor", "aot_eager"])
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    def test_unspecialized_float_foreach_add_cpu_low_precision(self, backend):
+        # Eager CPU add rounds the scalar to bf16/fp16, so the float specializes and
+        # compiled add matches eager bitwise. In bf16, eager [-2.0] + 2.003 is 0.0;
+        # an unrounded fp32 scalar would give 0.003.
+        for dtype in (torch.bfloat16, torch.float16):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend(backend)
+            compiled_add = torch.compile(
+                lambda xs, s: torch._foreach_add(xs, s), backend=cnt
+            )
+            xs = [torch.tensor([-2.0, 1.0], dtype=dtype)]
+            for s in (2.003, 0.37, 2.9):
+                self.assertEqual(
+                    compiled_add(xs, s), torch._foreach_add(xs, s), atol=0, rtol=0
+                )
+            self.assertGreater(cnt.frame_count, 1)
+
 
 class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -2058,11 +2075,12 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
         )
         self._check_foreach_scalar_tensorify(device, backend, ops)
 
-    @skipXPUIf(True, "unverified whether eager XPU _foreach_div.Scalar divides")
     @parametrize("backend", ["inductor", "aot_eager"])
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
     def test_unspecialized_float_foreach_div_tensorify(self, device, backend):
-        # Eager CUDA multiplies by the fp64 reciprocal, CPU divides.
+        # Eager CUDA multiplies by the fp64 reciprocal; CPU and slow-path
+        # backends divide. XPU's eager div kernel lives out-of-tree, so check
+        # accuracy and frame counts there without pinning 1-ULP rounding.
         if backend == "inductor" and device != "cpu" and not has_triton():
             self.skipTest("requires Triton")
 
@@ -2072,7 +2090,9 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
             return ys
 
         ops = (lambda xs, s: torch._foreach_div(xs, s * 3.0), inplace_div)
-        self._check_foreach_scalar_tensorify(device, backend, ops)
+        self._check_foreach_scalar_tensorify(
+            device, backend, ops, exact=device != "xpu"
+        )
 
         # Special divisors match eager bitwise too, -0.0 included.
         torch._dynamo.reset()
@@ -2085,7 +2105,7 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
                 compiled_div(xs, s), torch._foreach_div(xs, s), atol=0, rtol=0
             )
 
-    def _check_foreach_scalar_tensorify(self, device, backend, ops):
+    def _check_foreach_scalar_tensorify(self, device, backend, ops, *, exact=True):
         dtype_lists = [
             [torch.float32],
             [torch.float64],
@@ -2101,38 +2121,19 @@ class UnspecTestsDevice(torch._dynamo.test_case.TestCase):
                 [torch.bfloat16, torch.float32],
             ]
         scalars = (0.0013, 0.37, 2.9)
+        tol = {"atol": 0, "rtol": 0} if exact else {}
         for op, dtypes in itertools.product(ops, dtype_lists):
             torch._dynamo.reset()
             cnt = CompileCounterWithBackend(backend)
             compiled_op = torch.compile(op, backend=cnt)
             xs = [torch.randn(64, device=device, dtype=dtype) * 3 for dtype in dtypes]
             for s in scalars:
-                self.assertEqual(compiled_op(xs, s), op(xs, s), atol=0, rtol=0)
+                self.assertEqual(compiled_op(xs, s), op(xs, s), **tol)
 
             if dtypes == [torch.float32, torch.float64]:
                 self.assertGreater(cnt.frame_count, 1)
             else:
                 self.assertEqual(cnt.frame_count, 1)
-
-    @onlyCPU
-    @parametrize("backend", ["inductor", "aot_eager"])
-    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
-    def test_unspecialized_float_foreach_add_cpu_low_precision(self, device, backend):
-        # Eager CPU add rounds the scalar to bf16/fp16, so the float specializes and
-        # compiled add matches eager bitwise. In bf16, eager [-2.0] + 2.003 is 0.0;
-        # an unrounded fp32 scalar would give 0.003.
-        for dtype in (torch.bfloat16, torch.float16):
-            torch._dynamo.reset()
-            cnt = CompileCounterWithBackend(backend)
-            compiled_add = torch.compile(
-                lambda xs, s: torch._foreach_add(xs, s), backend=cnt
-            )
-            xs = [torch.tensor([-2.0, 1.0], device=device, dtype=dtype)]
-            for s in (2.003, 0.37, 2.9):
-                self.assertEqual(
-                    compiled_add(xs, s), torch._foreach_add(xs, s), atol=0, rtol=0
-                )
-            self.assertGreater(cnt.frame_count, 1)
 
     @parametrize("backend", ["inductor", "aot_eager"])
     @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
