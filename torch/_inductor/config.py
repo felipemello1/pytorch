@@ -2921,8 +2921,8 @@ class triton:
     # elements per thread: XBLOCK=2048, num_warps=4. Without max-autotune it is the
     # only config for these kernels. Set False (or the env var to 0) to keep the
     # default configs.
-    sm103_data_movement_16_per_thread: bool = (
-        os.environ.get("TORCHINDUCTOR_SM103_DATA_MOVEMENT_16_PER_THREAD", "1") == "1"
+    sm103_copy_kernel_xblock_2048: bool = (
+        os.environ.get("TORCHINDUCTOR_SM103_COPY_KERNEL_XBLOCK_2048", "1") == "1"
     )
 
 

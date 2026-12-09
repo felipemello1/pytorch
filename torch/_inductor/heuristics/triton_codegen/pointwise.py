@@ -84,9 +84,10 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         inductor_meta,
         triton_meta: dict[str, Any] | None = None,
     ):
-        """1D candidate configs. On sm_103, a `data_movement_16bit` kernel gets one config.
+        """Return 1D candidate configs: 1024/4 and 512/8, plus hinted configs (or `bs` alone without autotune).
 
-        That config has 16 elements per thread. The default 8 per thread moves one 16-byte
+        On sm_103, a `data_movement_16bit` copy kernel gets one config with 16 elements
+        per thread (XBLOCK=2048, 4 warps). The default 8 per thread moves one 16-byte
         vector of bf16: too few bytes in flight on sm_103 when the data is in L2.
         GB300, bf16 cat [4096, 64, 64] + [4096, 64, 32] on dim 2:
 
@@ -97,7 +98,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         Autotune flushes L2 before timing, so the two configs tie and the pick follows
         candidate order. One config makes the pick deterministic. max_autotune also
         times the default configs, after this one.
-        `config.triton.sm103_data_movement_16_per_thread` turns this off.
+        `config.triton.sm103_copy_kernel_xblock_2048` turns this off.
         """
         max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
             "max_autotune_pointwise"

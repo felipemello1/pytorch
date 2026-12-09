@@ -46,6 +46,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
+    fresh_cache,
     get_code,
     get_importable_constexpr_types,
     is_triton_fp8_dtype_supported,
@@ -1767,17 +1768,45 @@ def helper(x):
                 False,
             )
 
-        for name, (fn, inputs, expected) in cases.items():
-            with self.subTest(name):
+        from torch._inductor.codegen import triton as triton_codegen
+
+        real_props = triton_codegen.triton_meta_device_props
+        with (
+            inductor_config.patch("compile_threads", 1),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda device: real_props(device)._replace(type="cuda", cc=103),
+            ),
+            fresh_cache(),
+        ):
+            for name, (fn, inputs, expected) in cases.items():
+                with self.subTest(name):
+                    code = " ".join(
+                        get_code(torch.compile(fn, fullgraph=True), *inputs)
+                    )
+
+                    self.assertEqual("'data_movement_16bit': True" in code, expected)
+                    if name == "in-place where":
+                        # The where kernel must write into the mm output, an in-place buffer.
+                        self.assertIn("in_out_ptr0", code)
+
+            fn, inputs, _ = cases["cat"]
+            with inductor_config.patch("triton.sm103_copy_kernel_xblock_2048", False):
                 code = " ".join(get_code(torch.compile(fn, fullgraph=True), *inputs))
+            self.assertNotIn("'data_movement_16bit'", code)
 
-                self.assertEqual("'data_movement_16bit': True" in code, expected)
-                if name == "in-place where":
-                    # The where kernel must write into the mm output, an in-place buffer.
-                    self.assertIn("in_out_ptr0", code)
-
+        # Non-sm_103 devices must not emit data_movement_16bit in inductor_meta.
         fn, inputs, _ = cases["cat"]
-        with inductor_config.patch("triton.sm103_data_movement_16_per_thread", False):
+        with (
+            inductor_config.patch("compile_threads", 1),
+            patch.object(
+                triton_codegen,
+                "triton_meta_device_props",
+                lambda device: real_props(device)._replace(type="cuda", cc=90),
+            ),
+            fresh_cache(),
+        ):
             code = " ".join(get_code(torch.compile(fn, fullgraph=True), *inputs))
         self.assertNotIn("'data_movement_16bit'", code)
 
