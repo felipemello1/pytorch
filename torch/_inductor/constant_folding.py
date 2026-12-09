@@ -550,8 +550,9 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
     (c) each output is static, on the CPU or a present accelerator, has a dtype in
         `_FOLDABLE_DTYPES` and is at most `max_bytes`;
     (d) no op in the graph writes its storage in place;
-    (e) it does not both read and write bf16/fp16, unless `emulate_precision_casts`: eager
-        rounds its result, while Inductor keeps fp32 between fused ops.
+    (e) it is a view or getitem, or it writes no bf16/fp16, or `emulate_precision_casts` is
+        set: eager rounds a bf16/fp16 result, while Inductor keeps fp32 between fused ops.
+        So in `fp32_table.bfloat16()`, `fp32_table` folds and the cast does not.
 
     A folded tensor read by a non-folded node becomes a constant if its subgraph holds an op
     that is not cheap to recompute (`_is_cheap_to_recompute`): a lone `arange` stays. The
@@ -760,14 +761,7 @@ def _is_foldable(
     ):
         return True
 
-    reads_low_precision = any(
-        input_node.meta["val"].dtype in _LOW_PRECISION_DTYPES
-        for input_node in node.all_input_nodes
-    )
-    writes_low_precision = any(
-        output.dtype in _LOW_PRECISION_DTYPES for output in outputs
-    )
-    return not (reads_low_precision and writes_low_precision)
+    return not any(output.dtype in _LOW_PRECISION_DTYPES for output in outputs)
 
 
 def _runs_eagerly_on(device: torch.device) -> bool:

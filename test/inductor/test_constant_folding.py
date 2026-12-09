@@ -231,13 +231,17 @@ class TestFoldConstructorSubgraphs(TestCase):
 
     def test_fp32_table_cast_to_bf16(self, device):
         def fn(x):
-            # Computed in fp32, then rounded once to bf16, in eager and in Inductor alike.
+            # The fp32 table folds, the cast does not: eager would round the table to
+            # bf16, while Inductor keeps it in fp32 inside the add.
             return x + rope_frequencies(56, device).bfloat16()
 
-        self._assert_matches_eager(
-            fn, torch.randn(28, device=device, dtype=torch.bfloat16)
-        )
+        x = torch.randn(28, device=device, dtype=torch.bfloat16)
+        out = torch.compile(fn)(x)
         self.assertEqual(num_folded(), 1)
+
+        torch._dynamo.reset()
+        with config.patch(constant_fold_constructor_subgraphs=False):
+            self.assertEqual(out, torch.compile(fn)(x), atol=0, rtol=0)
 
     @config.patch(constant_fold_constructor_subgraphs_max_bytes=128)
     def test_graph_bytes_capped(self, device):
