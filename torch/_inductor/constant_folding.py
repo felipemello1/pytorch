@@ -9,6 +9,7 @@ import torch
 import torch.utils._pytree as pytree
 from torch._dynamo.utils import counters
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
+from torch._inductor import config
 from torch._inductor.freezing_utils import maybe_set_is_frozen_param
 from torch._inductor.fx_utils import (
     get_mutated_storages,
@@ -515,6 +516,12 @@ _FOLDABLE_DTYPES = OrderedSet(
     ]
 )
 
+_LOW_PRECISION_DTYPES = OrderedSet([torch.float16, torch.bfloat16])
+
+# Ops that are not pointwise but that Inductor still turns into index math in each consumer.
+# prims.rev is flip after decomposition.
+_INDEX_MATH_OPS = OrderedSet([aten.cat, aten.constant_pad_nd, aten.repeat, prims.rev])
+
 # Random ops, and ops whose output shape or scalar output depends on the input values.
 _UNFOLDABLE_TAGS = OrderedSet(
     [
@@ -542,7 +549,9 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
     (b) every node it reads folds too, so nothing that reads a placeholder or get_attr folds;
     (c) each output is static, on the CPU or a present accelerator, has a dtype in
         `_FOLDABLE_DTYPES` and is at most `max_bytes`;
-    (d) no op in the graph writes its storage in place.
+    (d) no op in the graph writes its storage in place;
+    (e) it does not both read and write bf16/fp16, unless `emulate_precision_casts`: eager
+        rounds its result, while Inductor keeps fp32 between fused ops.
 
     A folded tensor read by a non-folded node becomes a constant if its subgraph holds an op
     that is not cheap to recompute (`_is_cheap_to_recompute`): a lone `arange` stays. The
@@ -639,8 +648,15 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
                 )
                 try:
                     values[node] = node.target(*args, **kwargs)  # type: ignore[operator]
-                except (RuntimeError, NotImplementedError) as error:
-                    # E.g. eager has no kernel for this dtype, or no deterministic one.
+                except (
+                    RuntimeError,
+                    NotImplementedError,
+                    IndexError,
+                    ValueError,
+                ) as error:
+                    # E.g. eager has no kernel for this dtype, or no deterministic one, or an
+                    # index is out of bounds. The compiled code then runs the op, as it would
+                    # without this pass.
                     log.debug("Not folding %s: eager raised %s", node, error)
 
             for input_node in node.all_input_nodes:
@@ -703,7 +719,7 @@ def _is_foldable(
     written_storages: OrderedSet[int],
     max_bytes: int,
 ) -> bool:
-    """Whether `node` meets rules (a) to (d) of `fold_constructor_subgraphs`."""
+    """Whether `node` meets rules (a) to (e) of `fold_constructor_subgraphs`."""
     if node.op != "call_function" or any(
         input_node not in foldable for input_node in node.all_input_nodes
     ):
@@ -722,7 +738,7 @@ def _is_foldable(
 
     val = node.meta.get("val")
     outputs = val if isinstance(val, (list, tuple)) else [val]
-    return len(outputs) > 0 and all(
+    if len(outputs) == 0 or not all(
         isinstance(output, torch.Tensor)
         and output.layout == torch.strided
         and not output.is_nested
@@ -733,7 +749,25 @@ def _is_foldable(
         and output.numel() * output.element_size() <= max_bytes
         and get_storage(output) not in written_storages
         for output in outputs
+    ):
+        return False
+
+    # Rule (e). A view or getitem does not round.
+    if (
+        config.emulate_precision_casts
+        or target is operator.getitem
+        or _is_view_op(target)
+    ):
+        return True
+
+    reads_low_precision = any(
+        input_node.meta["val"].dtype in _LOW_PRECISION_DTYPES
+        for input_node in node.all_input_nodes
     )
+    writes_low_precision = any(
+        output.dtype in _LOW_PRECISION_DTYPES for output in outputs
+    )
+    return not (reads_low_precision and writes_low_precision)
 
 
 def _runs_eagerly_on(device: torch.device) -> bool:
@@ -754,24 +788,26 @@ def _runs_eagerly_on(device: torch.device) -> bool:
 
 
 def _is_cheap_to_recompute(node: torch.fx.Node) -> bool:
-    """Whether `node` is a view, a constructor, or a pointwise op that is not a math-library call.
+    """Whether Inductor recomputes `node` in each consumer at about the cost of a load.
 
-        iota, full, view, getitem        -> True
-        mul, add, where                  -> True: Inductor inlines them into each consumer
-        pow, cos (_TRANSCENDENTAL_OPS)   -> False: a math-library call per element
-        cumsum, scatter, sort            -> False: a kernel of their own
-        flip, repeat, cat                -> False, though Inductor turns them into index math
+        iota, full, view, getitem         -> True
+        mul, add, where                   -> True: Inductor inlines them into each consumer
+        rev (flip), repeat, cat, pad      -> True: index math (_INDEX_MATH_OPS)
+        pow, cos (_TRANSCENDENTAL_OPS)    -> False: a math-library call per element
+        cumsum, scatter, sort             -> False: a kernel of their own
 
-    So `iota -> mul -> cumsum` is worth a constant, and `iota -> mul` is not.
+    So `iota -> mul -> cumsum` is worth a constant, and `iota -> flip` is not.
     """
     target = node.target
     if target is operator.getitem or _is_view_op(target) or not node.all_input_nodes:
         return True
 
-    return (
-        isinstance(target, torch._ops.OpOverload)
-        and torch.Tag.pointwise in target.tags
-        and target.overloadpacket not in _TRANSCENDENTAL_OPS
+    return isinstance(target, torch._ops.OpOverload) and (
+        target.overloadpacket in _INDEX_MATH_OPS
+        or (
+            torch.Tag.pointwise in target.tags
+            and target.overloadpacket not in _TRANSCENDENTAL_OPS
+        )
     )
 
 

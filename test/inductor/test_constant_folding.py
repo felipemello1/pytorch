@@ -65,7 +65,7 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
-    @parametrize("case", ["written_in_place", "resize", "irecv"])
+    @parametrize("case", ["written_in_place", "resize", "irecv", "index_out_of_bounds"])
     def test_not_folded(self, case):
         def fn(x):
             table = torch.arange(16.0).cumsum(0)
@@ -74,6 +74,9 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
             elif case == "resize":
                 # resize returns uninitialized memory past the 4 values.
                 table = torch.ops.aten.resize.default(torch.arange(4.0), [16])
+            elif case == "index_out_of_bounds":
+                # Eager raises IndexError; the compiled kernel checks the index when it runs.
+                table = table.index_select(0, torch.full([1], 99))
             else:
                 # The functional irecv writes the received values into its input.
                 received = torch.ops._c10d_functional.irecv.default(table, 0, 0, "0")
@@ -165,6 +168,7 @@ class TestFoldConstructorSubgraphs(TestCase):
             "over_max_bytes",
             "dynamic_shape",
             "random",
+            "index_math",
         ],
     )
     @config.patch(constant_fold_constructor_subgraphs_max_bytes=1024)
@@ -177,6 +181,11 @@ class TestFoldConstructorSubgraphs(TestCase):
                 table = torch.zeros(n, device=device)
             elif case == "cheap_pointwise":
                 table = torch.arange(n, device=device) * 2 + 1
+            elif case == "index_math":
+                # flip, cat, repeat and pad: Inductor computes each value from its index.
+                positions = torch.arange(n // 4, device=device)
+                table = torch.cat([positions.flip(0), positions]).repeat(2)
+                table = torch.nn.functional.pad(table[1:-1], (1, 1))
             elif case == "over_max_bytes":
                 # 129 int64 values: 1032 bytes
                 table = torch.arange(129, device=device).cumsum(0)[:n]
@@ -193,6 +202,42 @@ class TestFoldConstructorSubgraphs(TestCase):
         else:
             self.assertEqual(compiled(x), fn(x), atol=0, rtol=0)
         self.assertEqual(num_folded(), 0)
+
+    @parametrize("warn_only", [False, True])
+    def test_deterministic_algorithms(self, device, warn_only):
+        def fn(x):
+            return x + torch.arange(16, device=device).cumsum(0)
+
+        # With warn_only, eager can still run a nondeterministic kernel (CUDA
+        # scatter_reduce "prod"), so nothing folds.
+        with DeterministicGuard(True, warn_only=warn_only):
+            self._assert_matches_eager(fn, torch.randn(16, device=device))
+        self.assertEqual(num_folded(), 0 if warn_only else 1)
+
+    @parametrize("emulate_precision_casts", [False, True])
+    def test_low_precision_chain(self, device, emulate_precision_casts):
+        def fn(x):
+            # Eager rounds the result of each bf16 op. Inductor keeps fp32 between them,
+            # unless emulate_precision_casts.
+            angles = (torch.arange(256.0, device=device) / 37 - 3).bfloat16()
+            return x + angles.mul(8).cos()
+
+        x = torch.randn(256, device=device)
+        with config.patch(emulate_precision_casts=emulate_precision_casts):
+            out = torch.compile(fn)(x)
+        if emulate_precision_casts:
+            self.assertEqual(out, fn(x), atol=0, rtol=0)
+        self.assertEqual(num_folded(), 1 if emulate_precision_casts else 0)
+
+    def test_fp32_table_cast_to_bf16(self, device):
+        def fn(x):
+            # Computed in fp32, then rounded once to bf16, in eager and in Inductor alike.
+            return x + rope_frequencies(56, device).bfloat16()
+
+        self._assert_matches_eager(
+            fn, torch.randn(28, device=device, dtype=torch.bfloat16)
+        )
+        self.assertEqual(num_folded(), 1)
 
     @config.patch(constant_fold_constructor_subgraphs_max_bytes=128)
     def test_graph_bytes_capped(self, device):

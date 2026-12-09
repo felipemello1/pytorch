@@ -551,7 +551,8 @@ def post_grad_passes(
     #   propagation rejects them.
     # Skipped in modes that choose each op's kernel for its numerics, since eager kernels
     # compute the constants: batch-invariant, strict numerics, and Inductor's deterministic
-    # mode while eager can still pick nondeterministic kernels (atomics in scatter_add).
+    # mode while eager can still pick nondeterministic kernels (atomics in scatter_reduce
+    # prod): deterministic algorithms are off or set with warn_only=True.
     # TODO: fold in invoke_subgraph bodies too, e.g. a RoPE table rebuilt by every repeated
     # layer. This needs _recursive_post_grad_passes to tell invoke_subgraph bodies from
     # pointwise-only ones, and a test that Inductor lowers a get_attr inside them.
@@ -563,7 +564,13 @@ def post_grad_passes(
         and not config.fx_wrapper
         and not config.batch_invariant
         and config.numerics != "strict"
-        and (not config.deterministic or torch.are_deterministic_algorithms_enabled())
+        and (
+            not config.deterministic_mode_enabled()
+            or (
+                torch.are_deterministic_algorithms_enabled()
+                and not torch.is_deterministic_algorithms_warn_only_enabled()
+            )
+        )
     ):
         changed_graph = GraphTransformObserver(
             gm, "constant_fold_constructor_subgraphs"
