@@ -1153,6 +1153,51 @@ class ForeachTests(TestCase):
         self.assertEqual(self._nodes_pre_fusion(fn, x), 2)
         self.assertEqual(x, expected)
 
+    @decorateIf(
+        unittest.skip("requires GPU"),
+        lambda params: params["device"] != "cpu" and (not HAS_GPU),
+    )
+    @decorateIf(
+        unittest.skip("Dynamo can't trace a complex .item(), used by foreach add"),
+        lambda params: params["case"] in ("add_computed", "mul_item")
+        and params["dtype"] == torch.complex64,
+    )
+    @parametrize("dtype", (torch.float32, torch.complex64))
+    @parametrize(
+        "case", ("mul_computed", "add_computed", "mul_item", "mul_view", "add_swapped")
+    )
+    @parametrize("device", ("cpu", GPU_TYPE))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    def test_inplace_foreach_reads_other_target(self, device, case, dtype):
+        # y's update reads x, which the same foreach op writes: it must read the old x.
+        # Inductor has no complex codegen, so complex64 runs ATen's foreach kernels.
+        if device != "cpu" and not HAS_GPU:
+            self.skipTest("requires GPU")
+
+        def fn(x, y):
+            if case == "mul_computed":
+                torch._foreach_mul_([x, y], x[0] + 1)
+            elif case == "mul_item":
+                torch._foreach_mul_([x, y], x[0].item())
+            elif case == "add_computed":
+                torch._foreach_add_([x, y], x[0] + 1)
+            elif case == "mul_view":
+                x_new, y_new = torch._foreach_mul([x, y], x[0])
+                x.copy_(x_new)
+                y.copy_(y_new)
+            else:
+                x_new, y_new = torch._foreach_add([x, y], [y, x])
+                x.copy_(x_new)
+                y.copy_(y_new)
+
+        x = torch.tensor([2.0, 3.0], device=device, dtype=dtype)
+        y = torch.tensor([10.0, 20.0], device=device, dtype=dtype)
+        x_eager, y_eager = x.clone(), y.clone()
+        fn(x_eager, y_eager)
+        torch.compile(fn, fullgraph=True)(x, y)
+        self.assertEqual(x, x_eager)
+        self.assertEqual(y, y_eager)
+
     @requires_gpu
     def test_multi_device(self):
         def test_foreach_add(a0, a1, b0, b1):

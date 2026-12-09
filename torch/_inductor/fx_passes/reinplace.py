@@ -707,6 +707,44 @@ def _is_control_deps_ordering_only_use(
     return view in additional_deps and view not in pass_through
 
 
+def _foreach_input_aliases_other_target(
+    node: torch.fx.Node, mutated_args: Sequence[torch.fx.Node]
+) -> bool:
+    """Whether an input of foreach `node` shares storage with a target, and is not
+    that same entry's target. In place, the op would read it after writing it:
+
+        _foreach_mul([x, y], x[0])    -> True   (y's update reads x)
+        _foreach_add([x, y], [y, x])  -> True
+        _foreach_mul([x], x[0])       -> True   (x[0] is part of x)
+        _foreach_mul([x, y], [x, y])  -> False  (each entry reads its own target)
+    """
+    entry_by_target_storage = {
+        get_node_storage(arg): j for j, arg in enumerate(mutated_args)
+    }
+    for value in (*node.args, *node.kwargs.values()):
+        if value is mutated_args:
+            continue
+
+        # A scalar tensor input is read by every entry.
+        entries: Sequence[torch.fx.node.Argument] = (
+            value if isinstance(value, (list, tuple)) else [value] * len(mutated_args)
+        )
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, torch.fx.Node):
+                continue
+
+            storage = get_node_storage(entry)
+            j = entry_by_target_storage.get(storage)
+            if storage is None or j is None:
+                continue
+
+            if j != i or not _same_size_stride_and_storage_offset(
+                entry.meta["val"], mutated_args[j].meta["val"]
+            ):
+                return True
+    return False
+
+
 def reinplace_inplaceable_ops_core(
     graph: torch.fx.Graph,
     *,
@@ -1615,7 +1653,11 @@ def reinplace_inplaceable_ops_core(
             if not all((arg, node) in copy_args_to_copy_nodes for arg in mutated_args):
                 continue
 
-            if can_rewire_results and can_inplace(node, mutated_args):
+            if (
+                can_rewire_results
+                and not _foreach_input_aliases_other_target(node, mutated_args)
+                and can_inplace(node, mutated_args)
+            ):
                 for arg in mutated_args:
                     copy_node = copy_args_to_copy_nodes[(arg, node)]
                     replacements[copy_node] = copy_node.args[0]
