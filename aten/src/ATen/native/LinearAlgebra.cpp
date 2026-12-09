@@ -283,7 +283,7 @@ TORCH_META_FUNC(_linalg_slogdet)(const Tensor& A) {
 }
 
 template <typename Meta>
-static void common_checks_baddbmm_bmm(Meta& meta, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha, bool is_bmm, const std::optional<Tensor>& self_baddbmm = std::nullopt) {
+static void common_checks_baddbmm_bmm(Meta& meta, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha, bool is_bmm, const std::optional<Tensor>& self_baddbmm = std::nullopt, bool resized_broadcast_self = false) {
   TORCH_CHECK(batch1.dim() == 3, "batch1 must be a 3D tensor");
   TORCH_CHECK(batch2.dim() == 3, "batch2 must be a 3D tensor");
 
@@ -311,7 +311,14 @@ static void common_checks_baddbmm_bmm(Meta& meta, const Tensor& batch1, const Te
   if (!is_bmm) {
     if (self_baddbmm.has_value()) {
       const auto& self = self_baddbmm.value();
-      if (beta.toComplexDouble() != 0.0) result.copy_(self);
+      // Non-CUDA backends (e.g. CPU's bmm_out_or_baddbmm_) read `result` as C.
+      // CUDA defers this copy to baddbmm_out_cuda_impl so cuBLASLt can consume
+      // distinct C and D operands without copying first, except when out == self
+      // was resized from a broadcastable shape (set_output_raw_strided mutates
+      // self's metadata and leaves newly grown batches uninitialized).
+      if (beta.toComplexDouble() != 0.0 && (!result.is_cuda() || resized_broadcast_self)) {
+        result.copy_(self);
+      }
       TORCH_CHECK(self.dim() == 3, "self must be a 3D tensor");
       const auto self_sizes = self.sizes();
       TORCH_CHECK(self_sizes == output_size,
@@ -329,7 +336,10 @@ TORCH_META_FUNC(bmm)(const Tensor& self, const Tensor& mat2) {
 TORCH_META_FUNC(baddbmm)(const Tensor& self, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha) {
   auto self_ = expand_size(self, {batch1.size(0), batch1.size(1), batch2.size(2)}, "baddbmm");
   TORCH_CHECK(self.dtype() == batch1.dtype(), "Input dtypes must be the same, got: input ", self.dtype(), ", batch1: ", batch1.dtype(), ", batch2: ", batch2.dtype());
-  common_checks_baddbmm_bmm(*this, batch1, batch2, beta, alpha, false, *self_);
+  const auto& maybe_out = maybe_get_output(0);
+  const bool resized_broadcast_self =
+      maybe_out.defined() && maybe_out.is_same(self) && !self_->is_same(self);
+  common_checks_baddbmm_bmm(*this, batch1, batch2, beta, alpha, false, *self_, resized_broadcast_self);
 }
 
 } // namespace meta

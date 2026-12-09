@@ -251,7 +251,11 @@ using detail::CuBlasLtGroupedMatrixLayout;
   } while (0)
 
 template <typename Dtype, typename C_Dtype = Dtype>
-static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype)) {
+static inline bool bgemm_internal_cublaslt(
+    CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype),
+    const C_Dtype* c_in = nullptr,
+    int64_t ldc_in = 0,
+    int64_t stridec_in = 0) {
 #if defined(USE_ROCM) && ROCM_VERSION == 60400
   // regression in ROCm 6.4, planned fixed in 6.4.1, hipblaslt TT fp32 calculation errors
   // best to disallow hipblaslt for this specific case
@@ -281,8 +285,16 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
       hbeta = beta;
       alpha_ptr = &halpha;
       beta_ptr = &hbeta;
+      // Distinct C/D must not run when alpha rounds to 0 in the compute scale
+      // type (cuBLASLt may skip writing D when alpha == 0 and beta == 1).
+      if (c_in != nullptr && static_cast<float>(halpha) == 0.0f) {
+        return false;
+      }
     }
 #endif
+  }
+  if (c_in != nullptr && alpha == static_cast<at::opmath_type<Dtype>>(0)) {
+    return false;
   }
 #ifndef USE_ROCM
   if constexpr (std::is_same_v<Dtype, at::Half>) {
@@ -339,7 +351,13 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
 #endif
   CuBlasLtMatrixLayout Adesc(abType, m, k, lda, opa != CUBLAS_OP_N);
   CuBlasLtMatrixLayout Bdesc(abType, k, n, ldb, opb != CUBLAS_OP_N);
-  CuBlasLtMatrixLayout Cdesc(cType, m, n, ldc);
+  CuBlasLtMatrixLayout Cdesc(cType, m, n, c_in ? ldc_in : ldc);
+  // When c_in is null, C aliases D and the layouts are identical, so reuse
+  // Cdesc rather than paying for a second cublasLtMatrixLayoutCreate.
+  std::optional<CuBlasLtMatrixLayout> Ddesc;
+  if (c_in != nullptr) {
+    Ddesc.emplace(cType, m, n, ldc);
+  }
 
   if (num_batches > 1) {
     int num_batches_as_int = static_cast<int>(num_batches);
@@ -348,16 +366,43 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
     Cdesc.setAttribute(CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
     Adesc.setAttribute(CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridea);
     Bdesc.setAttribute(CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
-    Cdesc.setAttribute(CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
+    Cdesc.setAttribute(
+        CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+        c_in ? stridec_in : stridec);
+    if (Ddesc.has_value()) {
+      Ddesc->setAttribute(CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
+      Ddesc->setAttribute(CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
+    }
   }
+  const auto Ddesc_raw = Ddesc.has_value() ? Ddesc->descriptor() : Cdesc.descriptor();
+  const void* c_operand = c_in ? static_cast<const void*>(c_in) : static_cast<const void*>(c);
 
 #ifndef USE_ROCM
-  uint32_t a_alignment = detail::getAlignment(reinterpret_cast<uintptr_t>(a));
-  uint32_t b_alignment = detail::getAlignment(reinterpret_cast<uintptr_t>(b));
-  uint32_t c_alignment = detail::getAlignment(reinterpret_cast<uintptr_t>(c));
+  // For distinct C/D, account for batch stride alignment as well so non-aligned
+  // batch planes cannot pick an over-aligned cuBLASLt algorithm.
+  auto batch_alignment = [num_batches](const void* ptr, int64_t stride, size_t elem_size) {
+    auto addr = reinterpret_cast<uintptr_t>(ptr);
+    if (num_batches > 1) {
+      addr |= static_cast<uintptr_t>(stride) * elem_size;
+    }
+    return detail::getAlignment(addr);
+  };
+  uint32_t a_alignment = c_in
+      ? batch_alignment(a, stridea, sizeof(Dtype))
+      : detail::getAlignment(reinterpret_cast<uintptr_t>(a));
+  uint32_t b_alignment = c_in
+      ? batch_alignment(b, strideb, sizeof(Dtype))
+      : detail::getAlignment(reinterpret_cast<uintptr_t>(b));
+  uint32_t c_alignment = c_in
+      ? batch_alignment(c_in, stridec_in, sizeof(C_Dtype))
+      : detail::getAlignment(reinterpret_cast<uintptr_t>(c));
   preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, a_alignment);
   preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, b_alignment);
   preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, c_alignment);
+  if (c_in != nullptr) {
+    uint32_t d_alignment = batch_alignment(c, stridec, sizeof(C_Dtype));
+    preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, d_alignment);
+  }
 #endif
 
   auto ltworkspace = CublasLtWorkspace();
@@ -372,7 +417,7 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   // on Blackwell+, we fake a n > 1 matmul when querying heuristics
   // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
 #ifndef USE_ROCM
-  const bool lie_to_cublaslt = mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
+  const bool lie_to_cublaslt = c_in == nullptr && mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
 #else
   const bool lie_to_cublaslt = false;
 #endif
@@ -404,6 +449,20 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
         1,
         &heuristicResult,
         &returnedResult));
+  } else if (c_in != nullptr) {
+    // Distinct-C/D fallback path: decline gracefully on NOT_SUPPORTED or any
+    // heuristic error instead of throwing.
+    cublasStatus = cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        computeDesc.descriptor(),
+        Adesc.descriptor(),
+        Bdesc.descriptor(),
+        Cdesc.descriptor(),
+        Ddesc_raw,
+        preference.descriptor(),
+        1,
+        &heuristicResult,
+        &returnedResult);
   } else {
     TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
@@ -411,14 +470,17 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
         Adesc.descriptor(),
         Bdesc.descriptor(),
         Cdesc.descriptor(),
-        Cdesc.descriptor(),
+        Ddesc_raw,
         preference.descriptor(),
         1,
         &heuristicResult,
         &returnedResult));
   }
-  if (returnedResult == 0) {
-    cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
+  if (cublasStatus != CUBLAS_STATUS_SUCCESS || returnedResult == 0 ||
+      (c_in != nullptr && heuristicResult.state != CUBLAS_STATUS_SUCCESS)) {
+    if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
+      cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
+    }
   }
   else {
     cublasStatus = cublasLtMatmul(
@@ -430,10 +492,10 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
       b,
       Bdesc.descriptor(),
       beta_ptr,
-      c,
+      c_operand,
       Cdesc.descriptor(),
       c,
-      Cdesc.descriptor(),
+      Ddesc_raw,
       &heuristicResult.algo,
       ltworkspace.ptr,
       ltworkspace.size,
@@ -445,6 +507,9 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
 #endif
   }
   if (cublasStatus != CUBLAS_STATUS_SUCCESS) {
+    if (c_in != nullptr) {
+      return false;
+    }
     TORCH_WARN(
       "bgemm_internal_cublaslt error: ",
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
@@ -993,6 +1058,72 @@ void bgemm<at::BFloat16, float>(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(at::BFloat16
   // TODO: Support tuning for BFloat16 inputs and FP32 output
   bgemm_internal<at::BFloat16, float>(CUDABLAS_BGEMM_ARGS(at::BFloat16));
 }
+
+template <typename Dtype>
+bool bgemm_with_distinct_c_and_d(
+    char transa,
+    char transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    at::opmath_type<Dtype> alpha,
+    const Dtype* a,
+    int64_t lda,
+    int64_t stridea,
+    const Dtype* b,
+    int64_t ldb,
+    int64_t strideb,
+    at::opmath_type<Dtype> beta,
+    const Dtype* c_in,
+    int64_t ld_c,
+    int64_t stride_c,
+    Dtype* d_out,
+    int64_t ld_d,
+    int64_t stride_d,
+    int64_t num_batches) {
+  if (c_in == nullptr || d_out == nullptr) {
+    return false;
+  }
+  if (m <= 1 || m > INT_MAX || n <= 1 || n > INT_MAX || k <= 1 || k > INT_MAX ||
+      lda <= 0 || lda > INT_MAX || ldb <= 0 || ldb > INT_MAX ||
+      ld_c < m || ld_c > INT_MAX || ld_d < m || ld_d > INT_MAX ||
+      num_batches <= 0 || num_batches > INT_MAX) {
+    return false;
+  }
+  return bgemm_internal_cublaslt<Dtype, Dtype>(
+      transa,
+      transb,
+      m,
+      n,
+      k,
+      alpha,
+      a,
+      lda,
+      stridea,
+      b,
+      ldb,
+      strideb,
+      beta,
+      d_out,
+      ld_d,
+      stride_d,
+      num_batches,
+      c_in,
+      ld_c,
+      stride_c);
+}
+
+template bool bgemm_with_distinct_c_and_d<at::Half>(
+    char, char, int64_t, int64_t, int64_t, at::opmath_type<at::Half>,
+    const at::Half*, int64_t, int64_t, const at::Half*, int64_t, int64_t,
+    at::opmath_type<at::Half>, const at::Half*, int64_t, int64_t,
+    at::Half*, int64_t, int64_t, int64_t);
+
+template bool bgemm_with_distinct_c_and_d<at::BFloat16>(
+    char, char, int64_t, int64_t, int64_t, at::opmath_type<at::BFloat16>,
+    const at::BFloat16*, int64_t, int64_t, const at::BFloat16*, int64_t, int64_t,
+    at::opmath_type<at::BFloat16>, const at::BFloat16*, int64_t, int64_t,
+    at::BFloat16*, int64_t, int64_t, int64_t);
 
 
 
