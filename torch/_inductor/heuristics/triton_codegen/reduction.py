@@ -156,9 +156,8 @@ def _outer_config_opt(
     if inductor_meta.get("batch_invariant"):
         # Pin a batch-size-independent tile so outer reductions keep the same
         # R0_BLOCK and num_warps across batch sizes.
-        x_block = 1 if inductor_meta.get("no_x_dim") else 16
         return make_config(
-            x_block,
+            16,
             min(rnumel, 32),
             num_warps=4,
             register_intensive=register_intensive,
@@ -239,7 +238,10 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_native_mm_configs,
         )
 
-        if inductor_meta.get("batch_invariant") and not inductor_meta.get("no_x_dim"):
+        batch_invariant = inductor_meta.get("batch_invariant")
+        # no_x_dim kernels (split scans, split-as-grid reductions) fix XBLOCK at 1,
+        # so their x hint stays 1.
+        if batch_invariant and not inductor_meta.get("no_x_dim"):
             size_hints = dict(size_hints)
             if "x" in size_hints:
                 size_hints["x"] = max(size_hints["x"], 4096)
@@ -262,7 +264,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             "autotune_hints", ()
         )
         MAX_R0_BLOCK = self._max_r0_block(device_major)
-        if size_hints["x"] >= 1024 and loads_and_red >= 10:
+        # Under batch_invariant, the load count must not pick configs: a batch-1
+        # graph can fuse more loads into the same per-row kernel than a batch-N one.
+        if size_hints["x"] >= 1024 and loads_and_red >= 10 and not batch_invariant:
             MAX_R0_BLOCK = 1024
             register_intensive = True
 
@@ -382,7 +386,13 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
         configs: list[Config] = []
 
-        if inductor_meta.get("add_persistent_rblock") and loads_and_red <= 8:
+        # Skipped under batch_invariant: the flag and the load count both depend on
+        # what the kernel fuses.
+        if (
+            inductor_meta.get("add_persistent_rblock")
+            and loads_and_red <= 8
+            and not batch_invariant
+        ):
             xnumel = max(4096 // rnumel, 1)
             c = make_config(
                 xnumel,

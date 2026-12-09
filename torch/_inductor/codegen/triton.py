@@ -5671,6 +5671,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
+                # TODO: under batch_invariant, a 1-row graph folds x out of this
+                # index. The load is then [1, R0_BLOCK], broadcast to [XBLOCK,
+                # R0_BLOCK], and rows can differ in bits from an N-row graph
+                # (x.t().sum(-1)). Load the full tile instead.
                 line = f"tl.load({var} + ({indexing.index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
                 # The block shape of tl.load depends on the indexing expression.

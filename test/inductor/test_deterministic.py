@@ -332,6 +332,26 @@ class DeterministicTest(TestCase):
         self.assertGreaterEqual(codes[0].count("def triton_"), 2)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_rms_norm_backward_batch_invariance(self):
+        # At T=1 the weight grad's sum over T becomes pointwise and fuses into the
+        # per-row dx kernel, so that kernel has more loads than at T=7.
+        def fn(x, w):
+            return torch.nn.functional.rms_norm(x, (8192,), w, 1e-6)
+
+        torch.manual_seed(0)
+        x_full = torch.randn(7, 8192, device=GPU_TYPE)
+        w = torch.randn(8192, device=GPU_TYPE)
+        grad_out = torch.randn(7, 8192, device=GPU_TYPE)
+        grad_x = {}
+        for size in (1, 7):
+            torch._dynamo.reset()
+            x = x_full[:size].clone().requires_grad_()
+            torch.compile(fn)(x, w.clone().requires_grad_()).backward(grad_out[:size])
+            grad_x[size] = x.grad
+        self.assertEqual(grad_x[1].view(torch.int32), grad_x[7][:1].view(torch.int32))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True)
     @torch.fx.experimental._config.patch(backed_size_oblivious=True)
     def test_batch_invariant_reduction_on_guarded_one_row(self):
