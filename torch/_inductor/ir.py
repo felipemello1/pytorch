@@ -8459,7 +8459,7 @@ class ExternKernel(InputsKernel):
             enable_python_dispatcher(),
             _fallback_kernel_symbol_tracking_context(shape_env),
             # The fake mode rejects the real tensors of graph constants unless told to take them.
-            allow_non_fake_inputs_temporarily(V.graph.fake_mode)
+            allow_non_fake_inputs_temporarily(V.fake_mode)
             if has_real_constant
             else nullcontext(),
         ):

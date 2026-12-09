@@ -110,10 +110,84 @@ class TestFoldConstructorSubgraphsGraph(TestCase):
             return x + torch.arange(16.0).cumsum(0)
 
         gm = make_fx(fn, tracing_mode="fake")(torch.randn(16))
+
         with torch.inference_mode():
             fold_constructor_subgraphs(gm, max_bytes=64 * 1024)
+
         (constant_node,) = gm.graph.find_nodes(op="get_attr")
         self.assertFalse(getattr(gm, constant_node.target).is_inference())
+
+    def test_hop_and_non_first_arg_alias_clones_constant(self):
+        from torch._ops import HigherOrderOperator
+
+        class _PassthroughHOP(HigherOrderOperator):
+            def __call__(self, *args, **kwargs):
+                return super().__call__(*args, **kwargs)
+
+        passthrough_hop = _PassthroughHOP("_test_const_fold_passthrough")
+
+        # HOP passing through a folded constant must clone it before returning.
+        gm_hop = make_fx(
+            lambda x: (x, torch.arange(16.0).cumsum(0)), tracing_mode="fake"
+        )(torch.randn(16))
+        (cumsum_node,) = gm_hop.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cumsum.default
+        )
+        out_node = gm_hop.graph.output_node()
+        with gm_hop.graph.inserting_before(out_node):
+            hop_node = gm_hop.graph.call_function(passthrough_hop, (cumsum_node,))
+        out_node.args = ((out_node.args[0][0], hop_node),)
+
+        self.assertTrue(fold_constructor_subgraphs(gm_hop, max_bytes=64 * 1024))
+        self.assertEqual(
+            len(
+                gm_hop.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.clone.default
+                )
+            ),
+            1,
+        )
+
+        # OpOverload whose schema aliases a non-first argument must also clone.
+        lib = torch.library.Library("_test_const_fold_alias", "DEF")
+        lib.define("alias_second(Tensor a, Tensor(b) b) -> Tensor(b)")
+        try:
+            op = torch.ops._test_const_fold_alias.alias_second.default
+            gm_alias = make_fx(
+                lambda x: (x, torch.arange(16.0).cumsum(0)), tracing_mode="fake"
+            )(torch.randn(16))
+            (x_node,) = gm_alias.graph.find_nodes(op="placeholder")
+            (cumsum_node,) = gm_alias.graph.find_nodes(
+                op="call_function", target=torch.ops.aten.cumsum.default
+            )
+            out_node = gm_alias.graph.output_node()
+            with gm_alias.graph.inserting_before(out_node):
+                alias_node = gm_alias.graph.call_function(op, (x_node, cumsum_node))
+            out_node.args = ((alias_node,),)
+
+            self.assertTrue(fold_constructor_subgraphs(gm_alias, max_bytes=64 * 1024))
+            self.assertEqual(
+                len(
+                    gm_alias.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.clone.default
+                    )
+                ),
+                1,
+            )
+        finally:
+            lib._destroy()
+
+    def test_impure_op_not_folded(self):
+        from torch.fx.node import _side_effectful_functions
+
+        gm = make_fx(
+            lambda x: x + torch.arange(16.0).cumsum(0), tracing_mode="fake"
+        )(torch.randn(16))
+        _side_effectful_functions.add(torch.ops.aten.cumsum.default)
+        try:
+            self.assertFalse(fold_constructor_subgraphs(gm, max_bytes=64 * 1024))
+        finally:
+            _side_effectful_functions.discard(torch.ops.aten.cumsum.default)
 
     # reinplace also refreshes the fake tensors; disabled, it can't hide a stale storage.
     @config.patch(disabled_passes="reinplace_inplaceable_ops")
@@ -268,6 +342,7 @@ class TestFoldConstructorSubgraphs(TestCase):
 
         x = torch.rand(16, device=device) * 100
         compiled = torch.compile(fn)(x)
+
         if case == "linalg_inv":
             self.assertEqual(compiled, fn(x))
         else:
@@ -282,6 +357,9 @@ class TestFoldConstructorSubgraphs(TestCase):
         x = torch.randn(16, device=device)
         out = torch.compile(fn)(x)
         self.assertEqual(num_folded(), 0)
+        self.assertGreaterEqual(
+            counters["inductor"]["constructor_fold_eager_errors"], 1
+        )
 
         torch._dynamo.reset()
         with config.patch(constant_fold_constructor_subgraphs=False):
@@ -353,10 +431,13 @@ class TestFoldConstructorSubgraphs(TestCase):
 
         x = torch.randn(4, 128, 28, device=device, requires_grad=True)
         positions = torch.randn(4, 128, device=device)
+
         out = torch.compile(fn)(x, positions)
         (grad_x,) = torch.autograd.grad(out.sum(), x)
+
         expected_out = fn(x, positions)
         (expected_grad_x,) = torch.autograd.grad(expected_out.sum(), x)
+
         self.assertEqual(out, expected_out)
         self.assertEqual(grad_x, expected_grad_x)
         self.assertGreaterEqual(num_folded(), 1)
