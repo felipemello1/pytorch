@@ -8167,9 +8167,9 @@ class Scheduler:
         if not config.benchmark_fusion and not is_multi_template:
             return FusionResult.fuse(True)
 
-        # Staged reductions cannot be represented by generic benchmark codegen.
-        # Initial standalone candidates need backend planning because their
-        # typed identity is created only after this profitability check.
+        # Staged, nested, and mix-order reductions cannot be represented by generic
+        # benchmark codegen. Initial standalone candidates need backend planning
+        # because their typed identity is created only after this check.
         fused_nodes = [*node1.get_nodes(), *node2.get_nodes()]
         device = fused_nodes[0].get_device()
         staged = isinstance(node1, FusedStagedReduction) or isinstance(
@@ -8178,9 +8178,18 @@ class Scheduler:
         nested = NestedReduction._is_dependent_reduction_pair(
             node1, node2
         ) and NestedReduction.can_fuse(node1, node2)
+
+        # TODO: benchmark mix-order pairs via _codegen_mix_order_reduction instead of
+        # bypassing benchmark_fusion; currently they fuse on MixOrderReduction.can_fuse alone.
+        mix_order = (
+            isinstance(node1, FusedMixOrderReductions)
+            or isinstance(node2, FusedMixOrderReductions)
+            or MixOrderReduction.are_mix_order_reductions(node1, node2)
+        )
         if (
             staged
             or nested
+            or mix_order
             or (
                 device is not None
                 and self.get_backend(device).has_sub_parent_epilogue(fused_nodes)
