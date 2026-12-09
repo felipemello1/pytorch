@@ -44,6 +44,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -1100,7 +1101,7 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 12, 120), 2048)
         self.assertEqual(first_r0_block(ROCmReductionHeuristic(), 9, 95), 2048)
 
-    @parametrize("backend,cc", [("cuda", 90), ("cuda", 103), ("hip", 94)])
+    @parametrize("backend,cc", [("cuda", 90), ("cuda", 103), ("hip", None)])
     @parametrize(
         "reduction_hint",
         [ReductionHint.INNER, ReductionHint.OUTER, ReductionHint.DEFAULT],
@@ -1110,9 +1111,6 @@ class TestTritonHeuristics(TestCase):
     ):
         # A batch-1 graph can fuse more loads into a per-row kernel than a batch-N
         # graph, so batch_invariant must pick one config for all of these kernels.
-        from torch._inductor.heuristics.triton_codegen.reduction import (
-            ReductionHeuristic,
-        )
         from torch._inductor.runtime.triton_heuristics import (
             filter_reduction_configs_for_determinism,
         )

@@ -154,8 +154,8 @@ def _outer_config_opt(
     num_warps = None
 
     if inductor_meta.get("batch_invariant"):
-        # Pin a batch-size-independent tile so outer reductions keep the same
-        # R0_BLOCK and num_warps across batch sizes.
+        # Pin the mid-batch outer tile (XBLOCK=16, R0_BLOCK=min(rnumel, 32), 4 warps,
+        # matching the 1024 < x <= 36864 branch below) across all batch sizes.
         return make_config(
             16,
             min(rnumel, 32),
@@ -239,8 +239,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         batch_invariant = inductor_meta.get("batch_invariant")
-        # no_x_dim kernels (split scans, split-as-grid reductions) fix XBLOCK at 1,
-        # so their x hint stays 1.
+        # Lift the batch-dim hint to >= 4096 (matching get_persistent_configs) so
+        # downstream x-based thresholds pick the same config across batch sizes.
+        # Skip no_x_dim kernels (split scans, split-as-grid), which fix XBLOCK=1.
         if batch_invariant and not inductor_meta.get("no_x_dim"):
             size_hints = dict(size_hints)
             if "x" in size_hints:

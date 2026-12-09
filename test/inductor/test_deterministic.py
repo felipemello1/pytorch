@@ -219,11 +219,12 @@ class DeterministicTest(TestCase):
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
     def test_non_persistent_reduction_batch_invariance(self):
-        # Non-persistent reductions with output dims (inner, outer, dynamic vs
-        # static batch) must match bitwise across batch sizes, B=1 fused with
-        # scatter_add must not multi-add, and 0-D scalar reductions still split.
-        def _bits(t):
-            return t.view(torch.int32 if t.dtype == torch.float32 else torch.int16)
+        """Inner, outer, dynamic-batch, and cooperative-enabled reductions stay bitwise identical across batch sizes."""
+
+        def _bits(tensor):
+            return tensor.view(
+                torch.int32 if tensor.dtype == torch.float32 else torch.int16
+            )
 
         torch.manual_seed(0)
         x_inner = torch.randn(512, 151936, device=GPU_TYPE, dtype=torch.float32)
@@ -236,15 +237,16 @@ class DeterministicTest(TestCase):
             torch._dynamo.reset()
             compiled = torch.compile(fn)
             ref_full = compiled(x_inner)
-            for sz in (1, 16, 256):
+            for batch_size in (1, 16, 256):
                 torch._dynamo.reset()
-                out = compiled(x_inner[:sz].contiguous())
+                actual = compiled(x_inner[:batch_size].contiguous())
                 self.assertEqual(
-                    _bits(ref_full[:sz]),
-                    _bits(out),
-                    msg=f"{name} diverged at size={sz}",
+                    _bits(ref_full[:batch_size]),
+                    _bits(actual),
+                    msg=f"{name} diverged at batch_size={batch_size}",
                 )
-            # Dynamic batch dim vs static batch dim
+
+            # Dynamic batch dim vs static batch dim.
             torch._dynamo.reset()
             x_dyn = x_inner[:16].contiguous()
             torch._dynamo.mark_dynamic(x_dyn, 0)
@@ -259,77 +261,110 @@ class DeterministicTest(TestCase):
         # at full batch vs x=16 at B=1), pinning _outer_config_opt.
         x_outer = torch.randn(4096, 128, 16, device=GPU_TYPE, dtype=torch.float32)
         torch._dynamo.reset()
-        c_outer = torch.compile(lambda x: x.sum(dim=1))
-        ref_outer = c_outer(x_outer)
-        for sz in (1, 16, 256):
+        compiled_outer = torch.compile(lambda x: x.sum(dim=1))
+        ref_outer = compiled_outer(x_outer)
+        for batch_size in (1, 16, 256):
             torch._dynamo.reset()
-            out = c_outer(x_outer[:sz].contiguous())
+            actual = compiled_outer(x_outer[:batch_size].contiguous())
             self.assertEqual(
-                _bits(ref_outer[:sz]),
-                _bits(out),
-                msg=f"outer sum(dim=1) diverged at size={sz}",
+                _bits(ref_outer[:batch_size]),
+                _bits(actual),
+                msg=f"outer sum(dim=1) diverged at batch_size={batch_size}",
             )
-
-        from torch._inductor.utils import run_and_get_code
-
-        # B=1 (xnumel == 1) non-persistent INNER/OUTER reductions and persistent
-        # reductions with XBLOCK > 1 must mask both tl.atomic_add and tl.store
-        # with xmask so padding lanes never multi-add or race neutral values.
-        idx1 = torch.zeros(1, device=GPU_TYPE, dtype=torch.int64)
-        out_buf = torch.zeros(4, device=GPU_TYPE, dtype=torch.float32)
-        x_b1_in = torch.ones(1, 2048, device=GPU_TYPE, dtype=torch.float32)
-        x_b1_out = torch.ones(1, 2048, 32, device=GPU_TYPE, dtype=torch.float32)
-
-        def b1_inner_atomic(buf, idx, x):
-            return buf.scatter_add(0, idx, x.sum(dim=-1))
-
-        def b1_outer_atomic(buf, idx, x):
-            return buf.scatter_add(0, idx, x[:, :, :1].sum(dim=1).view(-1))
-
-        for fn_a, x_a in ((b1_inner_atomic, x_b1_in), (b1_outer_atomic, x_b1_out)):
-            torch._dynamo.reset()
-            got_a, codes_a = run_and_get_code(
-                torch.compile(fn_a), out_buf.clone(), idx1, x_a
-            )
-            ref_a = fn_a(out_buf.clone(), idx1, x_a)
-            self.assertEqual(got_a, ref_a)
-            atomics = [ln for ln in codes_a[0].splitlines() if "tl.atomic_add(" in ln]
-            self.assertTrue(atomics and all("xmask" in ln for ln in atomics))
-
-        for fn_s, x_s in (
-            (lambda x: x.sum(dim=-1), x_b1_in),
-            (lambda x: x.amax(dim=-1), x_b1_in),
-            (lambda x: x[:, :, :1].sum(dim=1), x_b1_out),
-            (lambda x: x.amax(dim=-1), torch.ones(1, 256, device=GPU_TYPE)),
-        ):
-            torch._dynamo.reset()
-            got_s, codes_s = run_and_get_code(torch.compile(fn_s), x_s)
-            self.assertEqual(got_s, fn_s(x_s))
-            stores = [ln for ln in codes_s[0].splitlines() if "tl.store(" in ln]
-            self.assertTrue(stores and all("xmask" in ln for ln in stores))
 
         # Cooperative reductions are disabled under batch_invariant so batch
         # size cannot toggle cooperative vs non-cooperative reduction trees.
         x_coop = torch.randn(64, 131072, device=GPU_TYPE, dtype=torch.float32)
         with inductor_config.patch({"triton.cooperative_reductions": True}):
             torch._dynamo.reset()
-            c_coop = torch.compile(lambda x: x.sum(dim=-1))
-            ref_coop = c_coop(x_coop)
-            for sz in (1, 4, 16):
+            compiled_coop = torch.compile(lambda x: x.sum(dim=-1))
+            ref_coop = compiled_coop(x_coop)
+            for batch_size in (1, 4, 16):
                 torch._dynamo.reset()
-                out = c_coop(x_coop[:sz].contiguous())
+                actual = compiled_coop(x_coop[:batch_size].contiguous())
                 self.assertEqual(
-                    _bits(ref_coop[:sz]),
-                    _bits(out),
-                    msg=f"cooperative sum diverged at size={sz}",
+                    _bits(ref_coop[:batch_size]),
+                    _bits(actual),
+                    msg=f"cooperative sum diverged at batch_size={batch_size}",
                 )
 
-        # 0-D scalar reductions have no batch output dim and must keep split
-        # reductions so full-tensor losses stay parallel across SMs.
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_one_row_store_and_atomic_masks(self):
+        """B=1 reductions with XBLOCK > 1 keep xmask on both tl.atomic_add and tl.store."""
+        from torch._inductor.utils import run_and_get_code
+
+        indices = torch.zeros(1, device=GPU_TYPE, dtype=torch.int64)
+        out_buf = torch.zeros(4, device=GPU_TYPE, dtype=torch.float32)
+        x_inner = torch.ones(1, 2048, device=GPU_TYPE, dtype=torch.float32)
+        x_outer = torch.ones(1, 2048, 32, device=GPU_TYPE, dtype=torch.float32)
+
+        def inner_atomic(buf, idx, x):
+            return buf.scatter_add(0, idx, x.sum(dim=-1))
+
+        def outer_atomic(buf, idx, x):
+            return buf.scatter_add(0, idx, x[:, :, :1].sum(dim=1).view(-1))
+
+        for fn, x in ((inner_atomic, x_inner), (outer_atomic, x_outer)):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(
+                torch.compile(fn), out_buf.clone(), indices, x
+            )
+            expected = fn(out_buf.clone(), indices, x)
+            self.assertEqual(actual, expected)
+            atomics = [line for line in codes[0].splitlines() if "tl.atomic_add(" in line]
+            self.assertTrue(atomics and all("xmask" in line for line in atomics))
+
+        for fn, x in (
+            (lambda x: x.sum(dim=-1), x_inner),
+            (lambda x: x.amax(dim=-1), x_inner),
+            (lambda x: x[:, :, :1].sum(dim=1), x_outer),
+            (lambda x: x.amax(dim=-1), torch.ones(1, 256, device=GPU_TYPE)),
+        ):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(torch.compile(fn), x)
+            self.assertEqual(actual, fn(x))
+            stores = [line for line in codes[0].splitlines() if "tl.store(" in line]
+            self.assertTrue(stores and all("xmask" in line for line in stores))
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_scalar_reduction_keeps_split(self):
+        """0-D scalar reductions have no batch output dim and keep 2-stage split reductions."""
+        import re
+
+        from torch._inductor.utils import run_and_get_code
+
         x_scalar = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.float32)
         torch._dynamo.reset()
         _, codes = run_and_get_code(torch.compile(lambda x: x.sum()), x_scalar)
-        self.assertGreaterEqual(codes[0].count("def triton_"), 2)
+        reduction_kernels = re.findall(r"def triton_(?:red|per)_", codes[0])
+        self.assertGreaterEqual(len(reduction_kernels), 2)
+
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
+    def test_batch_invariant_online_softmax_with_fused_output(self):
+        """Online softmax keeps scalar accumulators even when B=1 fuses an extra [V] output."""
+        from torch._inductor.utils import run_and_get_code
+
+        torch.manual_seed(0)
+        x = torch.randn(8, 32768, device=GPU_TYPE, dtype=torch.float32) * 5
+        bias = torch.randn(32768, device=GPU_TYPE, dtype=torch.float32)
+
+        def fn(x, bias):
+            return torch.log_softmax(x + bias, dim=-1), x.sum(dim=0)
+
+        torch._dynamo.reset()
+        (out_full, _), codes_full = run_and_get_code(torch.compile(fn), x, bias)
+        torch._dynamo.reset()
+        (out_one, _), codes_one = run_and_get_code(
+            torch.compile(fn), x[:1].contiguous(), bias
+        )
+
+        self.assertEqual(out_full[:1].view(torch.int32), out_one.view(torch.int32))
+        if torch.version.hip is None:
+            self.assertIn("SCALAR_ACCUMULATORS", codes_full[0])
+            self.assertIn("SCALAR_ACCUMULATORS", codes_one[0])
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
