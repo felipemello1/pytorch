@@ -468,6 +468,29 @@ class MixOrderReductionTest(TestBase):
         check_one_split_size(8)
         check_one_split_size(16)
 
+    def _require_mix_order_split(
+        self, M: int, N: int, *, require_split: bool = True
+    ) -> None:
+        if (
+            not inductor_config.triton.mix_order_reduction
+            or inductor_config.cpp_wrapper
+        ):
+            self.skipTest("Mix order reduction not enabled (off under cpp_wrapper)")
+
+        if not require_split:
+            return
+
+        device = torch.device(
+            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
+        )
+        props = DeviceProperties.create(device)
+        if (
+            N >= props.multi_processor_count * 64
+            or V.choices.reduction_split_factor(device, M, N, inner_reduction=False)
+            == 1
+        ):
+            self.skipTest(f"The [{M}, {N}] column sum is not split on this device")
+
     @inductor_config.patch(
         {
             "triton.mix_order_reduction_autotune_split_size": True,
@@ -485,20 +508,10 @@ class MixOrderReductionTest(TestBase):
             split column sum     -> .sum(dim=1) of each [D, nsplit] first-stage buffer,
                                     in place of its second stage
         """
-        if not inductor_config.triton.mix_order_reduction:
-            self.skipTest("Mix order reduction not enabled")
-        from torch._inductor.codegen.simd import SIMDScheduling
-
         M, N = 32768, 768
-        device = torch.device(
-            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
-        )
-        if (
-            split_reductions
-            and V.choices.reduction_split_factor(device, M, N, inner_reduction=False)
-            == 1
-        ):
-            self.skipTest(f"The [{M}, {N}] column sum is not split on this device")
+        self._require_mix_order_split(M, N, require_split=split_reductions)
+
+        from torch._inductor.codegen.simd import SIMDScheduling
 
         sources = []
         generate = SIMDScheduling._generate_kernel_code_for_mix_order_reduction
@@ -543,18 +556,8 @@ class MixOrderReductionTest(TestBase):
     def test_split_weight_grad_finishes_in_second_stage(self, norm):
         """Each split weight grad sums the mix-order partials in its second stage,
         fused with the cast to bf16: no wrapper .sum(dim=0), no cast-only kernel."""
-        if (
-            not inductor_config.triton.mix_order_reduction
-            or inductor_config.cpp_wrapper
-        ):
-            self.skipTest("Mix order reduction not enabled (off under cpp_wrapper)")
-
         M, N = 32768, 768
-        device = torch.device(
-            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
-        )
-        if V.choices.reduction_split_factor(device, M, N, inner_reduction=False) == 1:
-            self.skipTest(f"The [{M}, {N}] column sum is not split on this device")
+        self._require_mix_order_split(M, N)
 
         x = torch.randn(M, N, dtype=torch.bfloat16, device=GPU_TYPE, requires_grad=True)
         w = torch.randn(N, dtype=torch.bfloat16, device=GPU_TYPE, requires_grad=True)
@@ -592,8 +595,8 @@ class MixOrderReductionTest(TestBase):
         Dynamic rows in [2, 4096] get the same split sizes, from the rows' upper bound.
         The mocked tuner stands in for timings where larger splits win.
         """
-        if not inductor_config.triton.mix_order_reduction:
-            self.skipTest("Mix order reduction not enabled")
+        self._require_mix_order_split(4096, 2048)
+
         from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
 
         autotune = CoordescTuner.autotune_single_field
@@ -607,6 +610,7 @@ class MixOrderReductionTest(TestBase):
         x = torch.randn(4096, 2048, device=GPU_TYPE)
         if dynamic:
             torch._dynamo.mark_dynamic(x, 0, min=2, max=4096)
+
         with (
             inductor_config.patch(
                 {
@@ -640,15 +644,8 @@ class MixOrderReductionTest(TestBase):
         With 64-bit indexing, program s stores its partials at s * D in int64:
         an int32 s * D can pass 2**31.
         """
-        if not inductor_config.triton.mix_order_reduction:
-            self.skipTest("Mix order reduction not enabled")
-
         M, N = 8192, 1024
-        device = torch.device(
-            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
-        )
-        if V.choices.reduction_split_factor(device, M, N, inner_reduction=False) == 1:
-            self.skipTest(f"The [{M}, {N}] column sum is not split on this device")
+        self._require_mix_order_split(M, N)
 
         def f(x):
             return x.sum(dim=-1), x.sum(dim=0).to(torch.bfloat16)
@@ -657,6 +654,7 @@ class MixOrderReductionTest(TestBase):
         torch._dynamo.mark_dynamic(x, 0)
         counter = CompileCounterWithBackend("inductor")
         opt_f = torch.compile(f, backend=counter)
+
         with inductor_config.patch(avoid_32bit_indexing_guards=int64_indexing):
             _, (code,) = utils.run_and_get_code(opt_f, x)
 

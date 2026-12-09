@@ -7774,6 +7774,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             pid = "tl.program_id(0)"
             if self.index_dtype != "tl.int32":
                 pid = f"{pid}.to({self.index_dtype})"
+
             for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                 if self.mix_order_partials_to_first_stage:
                     out_ptr = self.args.output(partial_accum.buffer_name)

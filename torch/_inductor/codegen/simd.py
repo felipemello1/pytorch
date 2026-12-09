@@ -3944,6 +3944,7 @@ class SIMDScheduling(BaseScheduling):
         # Read before the loop below changes the groups of node2's reductions.
         fused_group = node2.group[1]
         is_split_reduction = bool(node2_reductions[0].node._split_size)
+
         # With numel <= split size, a second stage would sum 1 partial per column: a
         # size-1 reduction, which Triton codegen can't emit. The workspace path can.
         second_stages = (
@@ -4025,15 +4026,15 @@ class SIMDScheduling(BaseScheduling):
                 ms, _ = self.benchmark_codegened_module(mod)
                 return ms
 
-            # Keep a second stage at 2+ partials per column (see second_stages above):
-            # stay below numel's upper bound. Without one, nsplit can't simplify to 1
+            # Cap the split below numel's upper bound so each second stage sums 2+
+            # partials. Unbounded numel: no cap, since nsplit can't simplify to 1
             # (1 partial at runtime is fine).
-            numel_upper = V.graph.sizevars.shape_env.bound_sympy(numel).upper
-            max_split_size = (
-                last_power_of_2(int(numel_upper) - 1)
-                if second_stages and not is_infinite(numel_upper)
-                else None
-            )
+            max_split_size = None
+            if second_stages:
+                numel_upper = V.graph.sizevars.shape_env.bound_sympy(numel).upper
+                if not is_infinite(numel_upper):
+                    max_split_size = last_power_of_2(int(numel_upper) - 1)
+
             kernel.rsplit_size = CoordescTuner.autotune_single_field(
                 _bench,
                 kernel.rsplit_size,
@@ -4074,12 +4075,16 @@ class SIMDScheduling(BaseScheduling):
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
 
         # The second stages now sum the kernel's partials; they run later with their epilogues.
+        fused_stage2: dict[scheduler.FusedSchedulerNode, Any] = {}
         for stage2 in second_stages.values():
             stage2.reduce_mix_order_partials(CeilDiv(numel, kernel.rsplit_size))
             fused = self.scheduler.name_to_fused_node[stage2.get_name()]
             if isinstance(fused, scheduler.FusedSchedulerNode):
-                scheduler.refresh_group_node_dependencies(fused)
-                fused.group = stage2.group
+                fused_stage2[fused] = stage2.group
+
+        for fused, group in fused_stage2.items():
+            scheduler.refresh_group_node_dependencies(fused)
+            fused.group = group
 
         # an extra round of reduction
         if len(converted_nodes) != len(kernel.saved_partial_accumulate):
@@ -4093,49 +4098,53 @@ class SIMDScheduling(BaseScheduling):
             nsplit = V.graph.wrapper_code.codegen_python_sizevar(
                 (numel + kernel.rsplit_size - 1) // kernel.rsplit_size
             )
-            for buffer_name, reduced in kernel.mix_order_partial_finishes(
+            finishes = kernel.mix_order_partial_finishes(
                 ws_name, nsplit, str(rnumel), rename
-            ):
-                buffer = V.graph.get_buffer(buffer_name)
-                if not isinstance(buffer, ir.Buffer):
-                    raise AssertionError(type(buffer))
+            )
+        else:
+            finishes = []
 
-                # Restore the exact original shape via .view() to handle keepdim
-                # and multi-dimensional reductions correctly.
-                final_shape = [
-                    V.graph.wrapper_code.codegen_python_sizevar(s)
-                    for s in buffer.get_layout().size
-                ]
-                reduced += f".view([{', '.join(final_shape)}])"
+        for buffer_name, reduced in finishes:
+            buffer = V.graph.get_buffer(buffer_name)
+            if not isinstance(buffer, ir.Buffer):
+                raise AssertionError(type(buffer))
 
-                spec = buffer.get_output_spec()
-                if isinstance(spec, ir.NonOwningLayout):
-                    # The buffer is a view into another buffer's storage (e.g. a
-                    # cat destination). Rebinding the name would leave the
-                    # underlying region never written; write through the view
-                    # instead. copy_() also handles any dtype conversion from the
-                    # torch.float workspace.
-                    # See https://github.com/pytorch/pytorch/issues/193061
-                    V.graph.wrapper_code.codegen_allocation(buffer)
-                    V.graph.wrapper_code.writeline(f"{buffer_name}.copy_({reduced})")
-                elif type(spec) in (ir.FixedLayout, ir.FlexibleLayout):
-                    # The workspace tensor is in torch.float, need a cast if the
-                    # buffer is not.
-                    if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
-                        reduced += f".to({buffer_dtype})"
-                    V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
-                    # mark the buffer as allocated, so we don't try to allocate
-                    # it again when it's later used
-                    V.graph.wrapper_code.allocated.add(buffer_name)
-                else:
-                    # Rebinding the name silently drops the write for any spec
-                    # that must be written through rather than bound (e.g.
-                    # MutationLayoutSHOULDREMOVE, CommBufferLayout). Fail loudly
-                    # rather than producing wrong results.
-                    raise AssertionError(
-                        f"unsupported mix-order reduction output spec "
-                        f"{type(spec).__name__} for {buffer_name}"
-                    )
+            # Restore the exact original shape via .view() to handle keepdim
+            # and multi-dimensional reductions correctly.
+            final_shape = [
+                V.graph.wrapper_code.codegen_python_sizevar(s)
+                for s in buffer.get_layout().size
+            ]
+            reduced += f".view([{', '.join(final_shape)}])"
+
+            spec = buffer.get_output_spec()
+            if isinstance(spec, ir.NonOwningLayout):
+                # The buffer is a view into another buffer's storage (e.g. a
+                # cat destination). Rebinding the name would leave the
+                # underlying region never written; write through the view
+                # instead. copy_() also handles any dtype conversion from the
+                # torch.float workspace.
+                # See https://github.com/pytorch/pytorch/issues/193061
+                V.graph.wrapper_code.codegen_allocation(buffer)
+                V.graph.wrapper_code.writeline(f"{buffer_name}.copy_({reduced})")
+            elif type(spec) in (ir.FixedLayout, ir.FlexibleLayout):
+                # The workspace tensor is in torch.float, need a cast if the
+                # buffer is not.
+                if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
+                    reduced += f".to({buffer_dtype})"
+                V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
+                # mark the buffer as allocated, so we don't try to allocate
+                # it again when it's later used
+                V.graph.wrapper_code.allocated.add(buffer_name)
+            else:
+                # Rebinding the name silently drops the write for any spec
+                # that must be written through rather than bound (e.g.
+                # MutationLayoutSHOULDREMOVE, CommBufferLayout). Fail loudly
+                # rather than producing wrong results.
+                raise AssertionError(
+                    f"unsupported mix-order reduction output spec "
+                    f"{type(spec).__name__} for {buffer_name}"
+                )
 
         kernel.deallocate_workspaces()
 
