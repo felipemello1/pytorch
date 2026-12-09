@@ -3446,6 +3446,12 @@ class OutputGraph(OutputGraphCommon):
                         size_input_index.setdefault(
                             shape_env.replace(arg.example.node.expr), i
                         )
+                # The backed symbols among them, hinted with each call's sizes.
+                hinted_size_inputs = [
+                    (symbol, i)
+                    for symbol, i in size_input_index.items()
+                    if symbol in shape_env.backed_var_to_val
+                ]
                 # A specialization can compile on a later call, from tensors Dynamo never
                 # fakified. Without their symbolic contexts, AOTAutograd would make every
                 # dim dynamic, including the dims that are static in this graph.
@@ -3535,26 +3541,26 @@ class OutputGraph(OutputGraphCommon):
                                 read_size,
                             ),
                             specialization,
-                            read_size,
                         )
                     )
 
                 @torch._dynamo.disable(reason="do not trace Dynamo-compiled graph")  # type: ignore[misc]
                 def specialized_dispatch(*args: Any, **kwargs: Any) -> Any:
-                    for check_fn, specialization, read_size in specialization_guards:
+                    for check_fn, specialization in specialization_guards:
                         if check_fn(args):
                             if specialization in specialization_cache:
                                 return specialization_cache[specialization](
                                     *args, **kwargs
                                 )
 
-                            # Hint with the size that selected the specialization, so a
+                            # Hint with the sizes that selected the specialization, so a
                             # range like `s > N` is not compiled and tuned for the generic
-                            # graph's size.
+                            # graph's sizes.
+                            size_hints = {s: args[i] for s, i in hinted_size_inputs}
                             with self.shape_env.patch_source_specialization(
                                 specialization.source,
                                 specialization.check_fn,
-                                hint=read_size(args),
+                                hints=size_hints,
                             ):
                                 # Modify gm so AOTAutogradCache key changes per specialization
                                 gm.meta["specialization"] = specialization
