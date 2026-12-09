@@ -94,13 +94,15 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             XBLOCK=1024, 4 warps (8 per thread)       14.6 us        23.7 us
             XBLOCK=2048, 4 warps (16 per thread)      11.1 us        23.6 us
 
-        Because `InductorBenchmarker.benchmark_gpu` flushes L2 before timing, flushed
-        times are nearly tied (7 of 8 cat shapes within 7%), so candidate order sways
-        autotune (picked in 29/32 copy runs as a 3rd candidate vs 6/32 listed first of 2).
-        Returning one config makes the pick deterministic. `coordinate_descent_tuning`
-        starts from it and may move away. Of five 1D configs timed on GB300 copies, none
-        was more than 0.2 us faster than this one.
+        Autotune flushes L2 before timing, so the two configs tie and the pick follows
+        candidate order. One config makes the pick deterministic. max_autotune also
+        times the default configs, after this one.
+        `config.triton.sm103_data_movement_16_per_thread` turns this off.
         """
+        max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
+            "max_autotune_pointwise"
+        )
+        configs_16_per_thread = []
         device = (triton_meta or {}).get("device")
         if (
             device is not None
@@ -112,19 +114,23 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             # 16 elements per thread at 4 warps: XBLOCK=2048 with 32-thread warps.
             xblock = 16 * 4 * device.warp_size_or_default
 
-            # Larger blocks mean fewer programs: keep at least 4 per SM, else use the default configs.
+            # Larger blocks mean fewer programs. The hint rounds numel up to a power
+            # of 2 (up to 2x), so 8 programs per SM at the hint keep 4 or more per SM
+            # at the real numel.
             if (
                 device.multi_processor_count > 0
-                and size_hints["x"] // xblock >= 4 * device.multi_processor_count
+                and size_hints["x"] // xblock >= 8 * device.multi_processor_count
             ):
-                return [triton_config_fn(size_hints, xblock, num_warps=4)]
+                configs_16_per_thread = [
+                    triton_config_fn(size_hints, xblock, num_warps=4)
+                ]
+                if not max_autotune:
+                    return configs_16_per_thread
 
-        if not inductor_meta.get("autotune_pointwise", True) and not (
-            inductor_meta.get("max_autotune")
-            or inductor_meta.get("max_autotune_pointwise")
-        ):
+        if not max_autotune and not inductor_meta.get("autotune_pointwise", True):
             return [triton_config_fn(size_hints, bs)]
         return [
+            *configs_16_per_thread,
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
             *hinted_configs,

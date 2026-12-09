@@ -8224,7 +8224,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         # 1D copies of 16-bit data (cat, clone, casts): see PointwiseHeuristic._configs_1d.
         if (
-            self._get_heuristic() == "pointwise"
+            config.triton.sm103_data_movement_16_per_thread
+            and self._get_heuristic() == "pointwise"
             and len(get_pointwise_prefixes(self.numels)) == 1
             and not self.atomic_add_found
             and not self.min_elem_per_thread
@@ -8237,11 +8238,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             )
             dtypes = [V.graph.get_dtype(name) for name in arg_names]
 
-            # Skip fp8 tensors (fnuz types don't set min_elem_per_thread) and 8-byte dtypes:
-            # at 16 elements per thread, an 8-byte tensor takes 128 bytes of registers per thread.
+            # Only 16-bit or smaller tensors: a 4-byte tensor already moves 32 bytes per
+            # thread at the default 8 elements per thread. Skip fp8 tensors too (fnuz
+            # types don't set min_elem_per_thread).
             if (
                 any(dtype.itemsize == 2 for dtype in dtypes)
-                and all(dtype.itemsize <= 4 for dtype in dtypes)
+                and all(dtype.itemsize <= 2 for dtype in dtypes)
                 and not any(
                     dtype.is_floating_point and dtype.itemsize == 1 for dtype in dtypes
                 )

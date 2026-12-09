@@ -373,7 +373,7 @@ class InductorMeta(typing.TypedDict, total=False):
     num_store: int
     num_reduction: int
     # 1D pointwise kernel that only copies, selects or casts values (no gather or atomic).
-    # Its tensors have elements of at most 4 bytes, one is 16-bit and none is fp8.
+    # Its tensors have elements of at most 2 bytes, one is 16-bit and none is fp8.
     data_movement_16bit: bool
     autotune_hints: typing.Any
     RSPLIT_SIZE: int

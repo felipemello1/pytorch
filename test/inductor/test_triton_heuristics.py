@@ -542,8 +542,11 @@ class TestTritonHeuristics(TestCase):
             (103, 152, 1 << 24, (), True),
             # Negative controls keep the configs of a kernel without the flag.
             (100, 152, 1 << 24, (), False),  # sm_100
-            (103, 152, 1 << 20, (), False),  # 512 programs: under 4 per SM
+            (103, 152, 1 << 20, (), False),  # 512 programs: under 8 per SM
             (103, 16, 1 << 16, (), False),  # 16-SM MIG slice: 2 programs per SM
+            # 4 per SM at the hint, but numel 2^16 + 1 launches 33 programs: 2 per SM
+            (103, 16, 1 << 17, (), False),
+            (103, 16, 1 << 18, (), True),  # 8 programs per SM at the hint
             (103, 0, 1 << 24, (), False),  # SM count unknown
             (103, 152, 1 << 24, (AutotuneHint.ONE_ELEMENT_PER_THREAD,), False),
         ],
@@ -569,11 +572,22 @@ class TestTritonHeuristics(TestCase):
             return [(config.kwargs["XBLOCK"], config.num_warps) for config in configs]
 
         flagged = xblock_and_warps({"data_movement_16bit": True})
+        flagged_max_autotune = xblock_and_warps(
+            {"data_movement_16bit": True, "max_autotune": True}
+        )
 
+        # max_autotune times the 16-per-thread config and the default configs.
         if uses_16_per_thread:
             self.assertEqual(flagged, [(2048, 4)])
+            self.assertEqual(
+                flagged_max_autotune,
+                [(2048, 4), *xblock_and_warps({"max_autotune": True})],
+            )
         else:
             self.assertEqual(flagged, xblock_and_warps({}))
+            self.assertEqual(
+                flagged_max_autotune, xblock_and_warps({"max_autotune": True})
+            )
 
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(

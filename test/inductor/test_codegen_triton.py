@@ -1728,7 +1728,7 @@ def helper(x):
         values = torch.randn(32, 8, 128, device=GPU_TYPE, dtype=dtype16)
         cases = {
             "cat": (lambda x, y: torch.cat([x, y], dim=2), (a, b), True),
-            "fp32 to 16-bit": (lambda x: x.to(dtype16), (a.float(),), True),
+            "fp32 to 16-bit": (lambda x: x.to(dtype16), (a.float(),), False),
             "in-place where": (
                 lambda m, x, w: torch.where(m, 0.0, x @ w),
                 (mask, a.view(512, 128), weight),
@@ -1775,6 +1775,11 @@ def helper(x):
                 if name == "in-place where":
                     # The where kernel must write into the mm output, an in-place buffer.
                     self.assertIn("in_out_ptr0", code)
+
+        fn, inputs, _ = cases["cat"]
+        with inductor_config.patch("triton.sm103_data_movement_16_per_thread", False):
+            code = " ".join(get_code(torch.compile(fn, fullgraph=True), *inputs))
+        self.assertNotIn("'data_movement_16bit'", code)
 
     def _pointwise_kernel(self, numel=12):
         with self._graph.set_current_device(torch.device("cpu")):
