@@ -332,9 +332,10 @@ class SIMDKernelFeatures:
             # Under batch_invariant, return the reduction nodes' hint. The checks below
             # read the whole kernel, which differs between graphs of one function: a grad
             # graph stores values saved for backward, and a 1-row graph has no x tiling score.
-            # TODO: two more whole-kernel inputs pick configs under batch_invariant:
-            # use_scalar_accumulators (load and output counts) and
-            # has_loadstore_with_contiguous_rdim.
+            # TODO: has_loadstore_with_contiguous_rdim still inspects the whole kernel
+            # (triton_heuristics._nonpromising_xblock_1), so a grad graph with an extra
+            # saved-tensor store can still pick a different config than no_grad. Left
+            # separate: gating it needs auditing XBLOCK=1 filtering on outer reductions.
             if config.batch_invariant:
                 return reduction_hint_val
 
@@ -408,6 +409,7 @@ class SIMDKernelFeatures:
     def reduction_hint(node: Any) -> ReductionHint:
         if not node.is_reduction():
             raise AssertionError("expected node to be a reduction")
+
         # Under batch_invariant, keep the IR hint: whether every access is contiguous
         # differs between graphs of one function. A 1-row graph drops the row stride,
         # and a grad graph can read a contiguous buffer saved for backward.
