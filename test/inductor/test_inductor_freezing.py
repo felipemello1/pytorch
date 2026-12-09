@@ -1054,6 +1054,36 @@ class OptimizeForInferenceTemplate(TestCase):
             out_compiled = func1(x.clone())
             self.assertEqual(out_eager, out_compiled)
 
+    @torch._inductor.config.patch({"cpp.enable_concat_linear": True})
+    def test_broadcast_bias_horizontal_addmm_fusion(self):
+        class ThreeAddMM(torch.nn.Module):
+            def __init__(self, widths, bias_shapes, device):
+                super().__init__()
+                self.ws = torch.nn.ParameterList(
+                    torch.nn.Parameter(torch.randn(64, n, device=device))
+                    for n in widths
+                )
+                self.bs = torch.nn.ParameterList(
+                    torch.nn.Parameter(torch.randn(*shape, device=device))
+                    for shape in bias_shapes
+                )
+
+            def forward(self, x):
+                return tuple(aten.addmm(b, x, w) for b, w in zip(self.bs, self.ws))
+
+        x = torch.randn(33, 64, device=self.device)
+
+        # Biases that broadcast in addmm cannot be concatenated, so these stay unfused.
+        for widths, bias_shapes in (
+            ((4, 16, 16), [(1,), (16,), (16,)]),
+            ((16, 16, 16), [(1, 16), (1, 16), (1, 16)]),
+        ):
+            torch._dynamo.reset()
+            mod = ThreeAddMM(widths, bias_shapes, self.device).eval()
+            with torch.no_grad():
+                ref = mod(x)
+                self.assertEqual(torch.compile(mod)(x), ref)
+
     @torch._inductor.config.patch(
         layout_optimization=True, force_layout_optimization=True
     )

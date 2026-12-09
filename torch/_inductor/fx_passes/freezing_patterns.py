@@ -186,6 +186,15 @@ def addmm_patterns_init():
             if "b3" in match.kwargs:
                 bias_inputs.append("b3")
 
+            # The fused addmm concatenates the biases along dim 0, so each needs one entry
+            # per output column. Broadcasting biases such as (1,) or (1, n) stay unfused.
+            if not all(
+                match.kwargs[b].meta["val"].shape
+                == match.kwargs[w].meta["val"].shape[-1:]
+                for w, b in zip(weight_inputs, bias_inputs)
+            ):
+                return False
+
             equal_shape_inputs.append(bias_inputs)
 
         for equal_shape_group in equal_shape_inputs:
@@ -227,24 +236,15 @@ def addmm_patterns_init():
         """Concatenate sibling frozen weights with aligned slices first and optional 16B pad.
 
         Example: widths (4, 32) bf16 -> cat order [32, 4] + pad 4 -> outputs restored to (4, 32).
+        Inputs passed check_concat_weights: weights are static (K, n_i) constants, biases (n_i,).
         """
         widths = [w.size(1) for w in weights]
-        static_widths = all(isinstance(n, int) for n in widths)
-        biases_alignable = biases is None or (
-            static_widths
-            and all(
-                b.ndim == 1 and isinstance(b.shape[0], int) and b.shape[0] == w.shape[1]
-                for b, w in zip(biases, weights)
-            )
-        )
         align = (
             get_alignment_size_dtype(weights[0].dtype)
-            if static_widths
-            and biases_alignable
-            and _pad_pass_measured(inp.device)
-            and all(w.dtype == weights[0].dtype for w in weights)
+            if _pad_pass_measured(inp.device)
             else 0
         )
+
         # Put aligned slices first so they start at aligned storage offsets.
         if align > 1:
             order = sorted(
