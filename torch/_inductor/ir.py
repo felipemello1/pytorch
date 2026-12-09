@@ -1859,6 +1859,10 @@ class Reduction(Loops):
                             changed = True
             return indices or broadcasted_reduction_indices, changed
 
+        # TODO: under batch_invariant, a 1-row graph drops its size-1 x var from each
+        # index, so it can vote INNER where an N-row graph votes OUTER: a [B, R] view
+        # of an [R, B] buffer, or 1-D broadcast reads that then count as full size.
+        # Vote as if size-1 output dims had size > 1.
         indices, changed = get_read_indices(r)
         if changed:
             indices, _ = get_read_indices(r)

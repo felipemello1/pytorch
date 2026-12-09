@@ -332,7 +332,9 @@ class SIMDKernelFeatures:
             # Under batch_invariant, return the reduction nodes' hint. The checks below
             # read the whole kernel, which differs between graphs of one function: a grad
             # graph stores values saved for backward, and a 1-row graph has no x tiling score.
-            # TODO: also isolate other whole-kernel inputs (num_load, add_persistent_rblock).
+            # TODO: two more whole-kernel inputs pick configs under batch_invariant:
+            # use_scalar_accumulators (load and output counts) and
+            # has_loadstore_with_contiguous_rdim.
             if config.batch_invariant:
                 return reduction_hint_val
 
@@ -406,9 +408,18 @@ class SIMDKernelFeatures:
     def reduction_hint(node: Any) -> ReductionHint:
         if not node.is_reduction():
             raise AssertionError("expected node to be a reduction")
-        if node.node.data.reduction_hint != ReductionHint.INNER and all(
-            dep.is_contiguous()
-            for dep in itertools.chain(node.read_writes.reads, node.read_writes.writes)
+        # Under batch_invariant, keep the IR hint: whether every access is contiguous
+        # differs between graphs of one function. A 1-row graph drops the row stride,
+        # and a grad graph can read a contiguous buffer saved for backward.
+        if (
+            not config.batch_invariant
+            and node.node.data.reduction_hint != ReductionHint.INNER
+            and all(
+                dep.is_contiguous()
+                for dep in itertools.chain(
+                    node.read_writes.reads, node.read_writes.writes
+                )
+            )
         ):
             return ReductionHint.INNER
         else:
