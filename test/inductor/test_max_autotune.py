@@ -5749,8 +5749,12 @@ class TestMaxAutotuneRemoteCache(TestCase):
                 torch.compile(mm, dynamic=dynamic)(a, b)
                 reset()
             global_stats.report()
-            # A 1D pointwise kernel with a dynamic xnumel has one config: nothing to autotune.
-            expected = Stats(0, 0, 0) if dynamic else Stats(2, 3, 2)
+            # On CUDA, a 1D pointwise kernel with a dynamic xnumel has one config:
+            # nothing to autotune (PointwiseHeuristic._dynamic_1d_configs).
+            skips_autotune = (
+                dynamic and GPU_TYPE == "cuda" and torch.version.hip is None
+            )
+            expected = Stats(0, 0, 0) if skips_autotune else Stats(2, 3, 2)
             self.assertEqual(global_stats.autotune_remote, expected)
 
 
