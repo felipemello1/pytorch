@@ -1947,12 +1947,12 @@ class DecompOneOffTests(TestCase):
             (a, b, torch.float32, torch.float32, (2, 4, 4), 0, 0.5),
             (big, big.mT, torch.float16, torch.float16, (4,), 1, 1e-3),
         ]
-        if self.device_type in ("cpu", "cuda"):
-            # alpha == 0: CPU and CUDA BLAS skip the product, so inf in a batch
-            # gives no NaN.
-            inf_a = a.clone()
-            inf_a[0, 0, 0] = float("inf")
-            cases.append((inf_a, b, torch.float32, torch.float32, (4,), 1, 0))
+        # alpha == 0: cuBLAS skips the product, so inf in a batch gives no NaN.
+        # CPU skips it only with a BLAS GEMM for the dtype: its batch stays finite.
+        alpha_zero_a = a.clone()
+        if self.device_type == "cuda":
+            alpha_zero_a[0, 0, 0] = float("inf")
+        cases.append((alpha_zero_a, b, torch.float32, torch.float32, (4,), 1, 0))
         for batch1, batch2, out_dtype, bias_dtype, bias_shape, beta, alpha in cases:
             c = torch.randn(bias_shape, dtype=bias_dtype, device=device)
             if beta == 0:
@@ -1973,6 +1973,34 @@ class DecompOneOffTests(TestCase):
         )
         self.assertEqual(res.stride(), ref.stride())
         self.assertEqual(res, ref)
+
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # alpha == 0 on CUDA runs no GEMM.
+        if self.device_type == "cuda":
+            decomposition = partial(
+                torch._decomp.decompositions.baddbmm_dtype,
+                out_dtype=torch.float32,
+                alpha=0,
+            )
+            graph = make_fx(decomposition)(c, a, b).graph
+            self.assertNotIn(
+                torch.ops.aten.bmm.dtype, [node.target for node in graph.nodes]
+            )
+
+        # A SymFloat beta or alpha (e.g. from .item()) adds no guard on its value.
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            res = torch.ops.aten.baddbmm.dtype(
+                torch.empty(4, device=device),
+                torch.empty(2, 4, 8, dtype=torch.bfloat16, device=device),
+                torch.empty(2, 8, 4, dtype=torch.bfloat16, device=device),
+                torch.float32,
+                beta=shape_env.create_unbacked_symfloat(),
+                alpha=shape_env.create_unbacked_symfloat(),
+            )
+        self.assertEqual(res.shape, (2, 4, 4))
 
     @onlyCPU
     @skipIfCrossRef

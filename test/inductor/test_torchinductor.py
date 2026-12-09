@@ -12296,10 +12296,10 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     def test_baddbmm_out_dtype_cpp_wrapper(self):
         a = torch.randn(2, 5, 7, dtype=torch.bfloat16, device=self.device)
         b = torch.randn(2, 7, 3, dtype=torch.bfloat16, device=self.device)
-        # alpha == 0 skips the GEMM on CPU and CUDA, like their BLAS: inf in a
-        # batch gives no NaN.
+        # alpha == 0 skips the GEMM on CUDA, like cuBLAS: inf in a batch gives no
+        # NaN. CPU skips it only with a BLAS GEMM for the dtype.
         alpha_zero_a = a.clone()
-        if self.device in ("cpu", "cuda"):
+        if self.device == "cuda":
             alpha_zero_a[0, 0, 0] = float("inf")
         # 2 * 200 * 200 * 7 overflows fp16 (max 65504) unless alpha scales it first.
         big_a = torch.full((2, 5, 7), 200.0, dtype=torch.float16, device=self.device)
@@ -12329,7 +12329,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     torch.compile(fn, fullgraph=True), bias, batch1, batch2
                 )
                 self.assertEqual(actual, expected)
-                if alpha == 0 and self.device in ("cpu", "cuda"):
+                if alpha == 0 and self.device == "cuda":
                     self.assertNotIn("bmm_dtype", code)
 
     @skip_if_device(
