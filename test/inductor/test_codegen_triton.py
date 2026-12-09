@@ -987,10 +987,11 @@ def helper(x):
         )
 
         # Min(1, u0) is provably 1: the kernel drops its x mask, so its configs must
-        # keep XBLOCK=1. u0 keeps the mask and gets the block of a large xnumel.
+        # keep XBLOCK=1. u0 keeps the mask, and its blocks grow past the hint up to
+        # its upper bound, 64.
         for xnumel, dynamic_xnumel, max_xblock in (
             (sympy.Min(1, u0), False, 1),
-            (u0, True, 1024),
+            (u0, True, 64),
         ):
             kernel = TritonKernel(
                 {"x": xnumel}, features=SIMDKernelFeatures([], xnumel, sympy.S.One)
@@ -1006,6 +1007,9 @@ def helper(x):
             )
             self.assertEqual(has_constant_xmask, not dynamic_xnumel)
             self.assertEqual(meta.get("dynamic_xnumel", False), dynamic_xnumel)
+            self.assertEqual(
+                meta.get("xnumel_upper_bound"), 64 if dynamic_xnumel else None
+            )
             self.assertEqual(max(cfg.kwargs["XBLOCK"] for cfg in configs), max_xblock)
 
     def test_reduction_invariant_load_indexing(self):

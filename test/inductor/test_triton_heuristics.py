@@ -43,6 +43,10 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen.pointwise import (
+    ROCmPointwiseHeuristic,
+    XPUPointwiseHeuristic,
+)
 from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
@@ -608,6 +612,58 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(
             configs({"x": 64, "y": 64}, {"dynamic_xnumel": True}),
             configs({"x": 64, "y": 64}, {}),
+        )
+
+    def test_dynamic_xnumel_atomic_and_bounded_pointwise_configs(self):
+        device = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=80, cc=80, warp_size=32
+        )
+
+        def configs(inductor_meta: InductorMeta):
+            return [
+                (cfg.kwargs["XBLOCK"], cfg.num_warps)
+                for cfg in pointwise(
+                    {"x": 8},
+                    triton_meta={"device": device},
+                    inductor_meta=inductor_meta,
+                    return_configs=True,
+                )
+            ]
+
+        # An atomic-add kernel keeps autotuning, over large-xnumel blocks.
+        atomic: InductorMeta = {"dynamic_xnumel": True, "atomic_add_found": True}
+        self.assertEqual(configs(atomic), [(1024, 4), (512, 8)])
+
+        # An xnumel proven <= 48 gets blocks of at most 64.
+        bounded: InductorMeta = {"dynamic_xnumel": True, "xnumel_upper_bound": 48}
+        self.assertEqual(configs(bounded), [(64, 1)])
+
+        # max_autotune keeps every default-mode config.
+        for meta in ({"dynamic_xnumel": True}, atomic, bounded):
+            self.assertLessEqual(
+                set(configs(meta)), set(configs({**meta, "max_autotune": True}))
+            )
+
+    @parametrize("heuristic_cls", [ROCmPointwiseHeuristic, XPUPointwiseHeuristic])
+    def test_dynamic_xnumel_backend_keeps_device_configs(self, heuristic_cls):
+        def configs(inductor_meta):
+            return [
+                triton_config_to_hashable(cfg)
+                for cfg in heuristic_cls().get_configs(
+                    {"x": TRITON_MAX_BLOCK["X"]},
+                    1024,
+                    triton_config,
+                    [],
+                    inductor_meta=inductor_meta,
+                )
+            ]
+
+        # The backend autotunes a dynamic 1D kernel over its full list: the 2 base
+        # configs and its device configs.
+        dynamic_configs = configs({"dynamic_xnumel": True})
+        self.assertGreater(len(dynamic_configs), 2)
+        self.assertEqual(
+            dynamic_configs, configs({"dynamic_xnumel": True, "max_autotune": True})
         )
 
     def test_dynamic_xnumel_autotuner_uses_source_size_hints(self):

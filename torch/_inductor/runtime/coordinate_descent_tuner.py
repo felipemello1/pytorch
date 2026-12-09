@@ -17,7 +17,12 @@ from .hints import (
     TRITON_MAX_BLOCK,
     TRITON_MAX_TENSOR_NUMEL,
 )
-from .runtime_utils import get_max_y_grid, red_text, triton_config_to_hashable
+from .runtime_utils import (
+    get_max_y_grid,
+    next_power_of_2,
+    red_text,
+    triton_config_to_hashable,
+)
 from .tiling import (
     block_to_prefix,
     get_max_block,
@@ -103,14 +108,18 @@ class CoordescTuner:
         max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
         size_hint = self.size_hints.get(prefix) if self.size_hints is not None else None
 
-        # A dynamic xnumel's hint is one sample size: don't cap a 1D kernel's XBLOCK at it.
+        # A dynamic xnumel's hint is one sample size: cap a 1D kernel's XBLOCK at the
+        # xnumel's upper bound instead.
         is_dynamic_1d_xblock = (
             prefix == "x"
             and self.size_hints is not None
             and len(self.size_hints) == 1
             and self.inductor_meta.get("dynamic_xnumel", False)
         )
-        if size_hint is None or is_dynamic_1d_xblock:
+        if is_dynamic_1d_xblock:
+            xnumel_upper_bound = self.inductor_meta.get("xnumel_upper_bound", max_block)
+            size_hint = max(size_hint, next_power_of_2(xnumel_upper_bound))
+        if size_hint is None:
             return max_block
         return min(max_block, size_hint)
 

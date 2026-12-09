@@ -376,6 +376,8 @@ class InductorMeta(typing.TypedDict, total=False):
     RSPLIT_SIZE: int
     # Set when xnumel is symbolic and not provably 1: its size hint is one sample size.
     dynamic_xnumel: bool
+    # Proven upper bound of a dynamic xnumel, set when finite.
+    xnumel_upper_bound: int
     has_loadstore_with_contiguous_rdim: bool
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool

@@ -8228,6 +8228,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             V.graph.sizevars.statically_known_equals(xnumel, 1)
         ):
             out["dynamic_xnumel"] = True
+
+            # A finite upper bound (e.g. mark_dynamic's max) caps the blocks.
+            xnumel_upper = V.graph.sizevars.shape_env.bound_sympy(xnumel).upper
+            if isinstance(xnumel_upper, sympy.Integer):
+                out["xnumel_upper_bound"] = int(xnumel_upper)
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

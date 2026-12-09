@@ -4878,6 +4878,7 @@ def _subkernel_fingerprint(combo_meta: dict[str, Any], i: int) -> tuple[Any, ...
         tuple(sorted(tma.items())),
         tuple(sorted(tiling_scores.items())),
         sub_meta.get("dynamic_xnumel", False),
+        sub_meta.get("xnumel_upper_bound"),
     )
 
 
@@ -5318,12 +5319,18 @@ def pointwise(
 
     if len(size_hints) == 1 and inductor_meta.get("dynamic_xnumel"):
         # A dynamic xnumel's hint is one sample size, often a small warmup batch.
-        # Use the block of a large xnumel, not capped at the hint.
+        # Use the block of a large xnumel, up to the xnumel's upper bound.
         # TODO: 2D/3D pointwise, reduction and shared-block combo kernels still size
         # from a dynamic hint (and per-sub-kernel combo coordinate descent caps blocks
         # at it). Each needs its own large-size configs, benchmarked separately.
         bs = max_bs
-        config_size_hints = {"x": max(size_hints["x"], TRITON_MAX_BLOCK["X"])}
+        max_xblock = min(
+            TRITON_MAX_BLOCK["X"],
+            next_power_of_2(
+                inductor_meta.get("xnumel_upper_bound", TRITON_MAX_BLOCK["X"])
+            ),
+        )
+        config_size_hints = {"x": max(size_hints["x"], max_xblock)}
 
     hinted_configs = autotune_hints_to_configs(
         inductor_meta.get("autotune_hints", OrderedSet()),

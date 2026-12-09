@@ -2542,7 +2542,8 @@ class triton:
     prefer_nd_tiling: bool = False
 
     # use triton.autotune for pointwise ops with complex layouts
-    # (a 1D kernel with a dynamic xnumel gets one config and is not autotuned)
+    # (on CUDA, most 1D kernels with a dynamic xnumel get one config and are not
+    # autotuned: `PointwiseHeuristic._dynamic_1d_configs`)
     # this should only be disabled for debugging/testing
     autotune_pointwise = True
 
