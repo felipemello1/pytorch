@@ -285,8 +285,7 @@ static inline bool bgemm_internal_cublaslt(
       hbeta = beta;
       alpha_ptr = &halpha;
       beta_ptr = &hbeta;
-      // Distinct C/D must not run when alpha rounds to 0 in the compute scale
-      // type (cuBLASLt may skip writing D when alpha == 0 and beta == 1).
+      // Decline if alpha underflows to 0 in half (see bgemm_with_distinct_c_and_d).
       if (c_in != nullptr && static_cast<float>(halpha) == 0.0f) {
         return false;
       }
@@ -415,7 +414,9 @@ static inline bool bgemm_internal_cublaslt(
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
   // on Blackwell+, we fake a n > 1 matmul when querying heuristics
-  // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
+  // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance.
+  // Distinct-C/D callers decline batch-invariant mode (canUseBaddbmmCudaLtWithDistinctCAndD);
+  // keep c_in == nullptr here because FakeCdesc assumes C == D.
 #ifndef USE_ROCM
   const bool lie_to_cublaslt = c_in == nullptr && mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
 #else
@@ -450,8 +451,8 @@ static inline bool bgemm_internal_cublaslt(
         &heuristicResult,
         &returnedResult));
   } else if (c_in != nullptr) {
-    // Distinct-C/D fallback path: decline gracefully on NOT_SUPPORTED or any
-    // heuristic error instead of throwing.
+    // Decline quietly only on NOT_SUPPORTED, returnedResult == 0, or a
+    // non-success heuristic state; surface unexpected cuBLASLt errors loudly.
     cublasStatus = cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         computeDesc.descriptor(),
@@ -463,6 +464,14 @@ static inline bool bgemm_internal_cublaslt(
         1,
         &heuristicResult,
         &returnedResult);
+    if (cublasStatus != CUBLAS_STATUS_SUCCESS &&
+        cublasStatus != CUBLAS_STATUS_NOT_SUPPORTED) {
+      TORCH_CUDABLAS_CHECK(cublasStatus);
+    }
+    if (cublasStatus == CUBLAS_STATUS_NOT_SUPPORTED || returnedResult == 0 ||
+        heuristicResult.state != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
   } else {
     TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
@@ -476,11 +485,8 @@ static inline bool bgemm_internal_cublaslt(
         &heuristicResult,
         &returnedResult));
   }
-  if (cublasStatus != CUBLAS_STATUS_SUCCESS || returnedResult == 0 ||
-      (c_in != nullptr && heuristicResult.state != CUBLAS_STATUS_SUCCESS)) {
-    if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
-      cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
-    }
+  if (returnedResult == 0) {
+    cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
   }
   else {
     cublasStatus = cublasLtMatmul(
@@ -507,7 +513,7 @@ static inline bool bgemm_internal_cublaslt(
 #endif
   }
   if (cublasStatus != CUBLAS_STATUS_SUCCESS) {
-    if (c_in != nullptr) {
+    if (c_in != nullptr && cublasStatus == CUBLAS_STATUS_NOT_SUPPORTED) {
       return false;
     }
     TORCH_WARN(
@@ -1081,10 +1087,10 @@ bool bgemm_with_distinct_c_and_d(
     int64_t ld_d,
     int64_t stride_d,
     int64_t num_batches) {
-  if (c_in == nullptr || d_out == nullptr) {
-    return false;
-  }
-  if (m <= 1 || m > INT_MAX || n <= 1 || n > INT_MAX || k <= 1 || k > INT_MAX ||
+  TORCH_INTERNAL_ASSERT(
+      c_in != nullptr && d_out != nullptr,
+      "bgemm_with_distinct_c_and_d requires non-null C and D pointers");
+  if (m <= 0 || m > INT_MAX || n <= 0 || n > INT_MAX || k <= 0 || k > INT_MAX ||
       lda <= 0 || lda > INT_MAX || ldb <= 0 || ldb > INT_MAX ||
       ld_c < m || ld_c > INT_MAX || ld_d < m || ld_d > INT_MAX ||
       num_batches <= 0 || num_batches > INT_MAX) {

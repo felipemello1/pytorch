@@ -311,11 +311,8 @@ static void common_checks_baddbmm_bmm(Meta& meta, const Tensor& batch1, const Te
   if (!is_bmm) {
     if (self_baddbmm.has_value()) {
       const auto& self = self_baddbmm.value();
-      // Non-CUDA backends (e.g. CPU's bmm_out_or_baddbmm_) read `result` as C.
-      // CUDA defers this copy to baddbmm_out_cuda_impl so cuBLASLt can consume
-      // distinct C and D operands without copying first, except when out == self
-      // was resized from a broadcastable shape (set_output_raw_strided mutates
-      // self's metadata and leaves newly grown batches uninitialized).
+      // CUDA copies `self` in `baddbmm_out_cuda_impl` (or passes it to cuBLASLt
+      // as C). Keep the copy if `out == self` grew from a broadcast shape.
       if (beta.toComplexDouble() != 0.0 && (!result.is_cuda() || resized_broadcast_self)) {
         result.copy_(self);
       }

@@ -292,9 +292,9 @@ TORCH_CUDA_CU_API void bgemm<at::BFloat16, float>(CUDABLAS_BGEMM_ARGTYPES_AND_C_
 // Strided batched GEMM via cuBLASLt with distinct read-only C (`c_in`) and
 // write-only D (`d_out`) buffers: D = alpha * (A @ B) + beta * C.
 // D must not alias A, B, or C and must have batch-disjoint planes. Returns
-// false without throwing if cuBLASLt cannot run the configuration (including
-// alpha == 0 after cast to compute scale type) so the caller can fall back to
-// copy-then-bgemm.
+// false if cuBLASLt does not support the configuration or alpha rounds to 0 in
+// the compute scale type (cuBLASLt may skip writing D when alpha == 0 and
+// beta == 1), so the caller can fall back to copy-then-bgemm.
 template <typename Dtype>
 bool bgemm_with_distinct_c_and_d(
     char transa,

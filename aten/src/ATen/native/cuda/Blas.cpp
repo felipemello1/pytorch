@@ -313,6 +313,7 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
   if (at::cuda::tunable::getTuningContext()->IsTunableOpEnabled()) {
     return false;
   }
+
   if (result.is_same(self) || self.dim() != 3 || result.dim() != 3) {
     return false;
   }
@@ -323,6 +324,7 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
       !isRowMajor3DWithValidLeadingDim(result)) {
     return false;
   }
+
   // Write target D must have batch-disjoint planes when batch_count > 1, and C
   // must not use undocumented batch stride 0 (e.g. from (1, M, N).expand(B, M, N)).
   if (result.sizes()[0] > 1 &&
@@ -339,6 +341,7 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
       result.is_alias_of(batch2)) {
     return false;
   }
+
   if (self.scalar_type() != batch1.scalar_type() ||
       batch2.scalar_type() != batch1.scalar_type() ||
       result.scalar_type() != batch1.scalar_type()) {
@@ -351,6 +354,7 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
       scalar_type != at::ScalarType::BFloat16) {
     return false;
   }
+
   // Batch-invariant mode (allow_splitk=False) keeps C == D: there
   // bgemm_internal_cublaslt gives M == 1 the algorithm of M > 1
   // (lie_to_cublaslt), which distinct C/D skips.
@@ -361,9 +365,8 @@ static bool canUseBaddbmmCudaLtWithDistinctCAndD(
       at::CuBLASReductionOption::DisallowReducedPrecisionDisallowSplitK) {
     return false;
   }
-  // Match addmm's m > 1, k > 1, n > 1 backstop (guards against cuBLASLt
-  // skipping D writes when alpha == 0, beta == 1; bgemm_with_distinct_c_and_d
-  // also checks alpha != 0 in the compute scale type).
+
+  // Match addmm's m > 1, k > 1, n > 1 backstop (see bgemm_with_distinct_c_and_d).
   return batch1.sizes()[1] > 1 && batch1.sizes()[2] > 1 && batch2.sizes()[2] > 1;
 #endif
 }
@@ -845,6 +848,13 @@ Tensor& addmm_out_cuda_impl(Tensor& result, const Tensor& self, const Tensor& ma
 }
 
 const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, const Tensor& batch1, const Tensor& batch2, const Scalar& beta, const Scalar& alpha) {
+  auto copy_self_to_result = [&]() {
+    // Clone a self that shares result's memory (e.g. result[0].t()): the copy
+    // would overwrite it while reading it.
+    const Tensor self_safe = result.is_alias_of(self) ? self.clone() : self;
+    result.copy_(*expand_size(self_safe, result.sizes(), "baddbmm"));
+  };
+
   // handle pathological cases that blas may not like
   if (result.numel() == 0) {
     return result;
@@ -853,19 +863,14 @@ const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, co
       return result.zero_();
     } else {
       if (!result.is_same(self)) {
-        // Clone a self that shares result's memory: the copy would overwrite
-        // it while reading it.
-        const Tensor self_safe = result.is_alias_of(self) ? self.clone() : self;
-        result.copy_(*expand_size(self_safe, result.sizes(), "baddbmm"));
+        copy_self_to_result();
       }
       return result.mul_(beta);
     }
   }
 
-  // When `result` is distinct from `self` and beta != 0, try handing C (`self`)
-  // and D (`result`) directly to cuBLASLt to avoid copying `self` into `result`
-  // first. Excludes alpha == 0 (checked here and again after scale-type cast in
-  // bgemm_with_distinct_c_and_d).
+  // Try passing distinct C (`self`) and D (`result`) to cuBLASLt to skip
+  // copying `self` into `result` (alpha == 0 excluded; see bgemm_with_distinct_c_and_d).
   if (!result.is_same(self) && beta.toComplexDouble() != 0.0) {
     if (alpha.toComplexDouble() != 0.0 &&
         canUseBaddbmmCudaLtWithDistinctCAndD(result, self, batch1, batch2)) {
@@ -922,10 +927,8 @@ const Tensor& baddbmm_out_cuda_impl(const Tensor& result, const Tensor& self, co
         return result;
       }
     }
-    // Fallback: copy expanded `self` into `result` and run standard bgemm. A
-    // self that shares result's memory (e.g. result[0].t()) is cloned first.
-    const Tensor self_safe = result.is_alias_of(self) ? self.clone() : self;
-    result.copy_(*expand_size(self_safe, result.sizes(), "baddbmm"));
+
+    copy_self_to_result();
   }
 
   bool transpose_result = false;
