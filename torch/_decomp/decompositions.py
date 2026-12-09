@@ -1674,7 +1674,7 @@ def addmm(self: Tensor, mat1: Tensor, mat2: Tensor, beta: int = 1, alpha: int = 
         beta = int(beta)
         alpha = int(alpha)
     out = alpha * torch.mm(mat1, mat2)
-    if beta == 0:
+    if isinstance(beta, numbers.Number) and beta == 0:
         return out
 
     # The output of aten.addmm is contiguous, we need to match this behavior in the decomposition.
@@ -1695,13 +1695,34 @@ def addmm_dtype(
     mat1: Tensor,
     mat2: Tensor,
     out_dtype: torch.dtype,
-    beta: int = 1,
-    alpha: int = 1,
+    beta: NumberType = 1,
+    alpha: NumberType = 1,
 ):
-    out = alpha * torch.mm(mat1, mat2, out_dtype=out_dtype)
-    if beta == 0:
+    torch._check(
+        self.dtype in (out_dtype, mat1.dtype),
+        lambda: f"self dtype must match either out_dtype or mat1 dtype, but got {self.dtype}",
+    )
+    utils.check_same_device(self, mat1, mat2, allow_cpu_scalar_tensors=False)
+
+    # Same dtype: eager runs plain addmm (scales fp16 in fp32, truncates ints).
+    if out_dtype == mat1.dtype:
+        return torch.addmm(self, mat1, mat2, beta=beta, alpha=alpha)
+
+    out = torch.mm(mat1, mat2, out_dtype=out_dtype)
+    if not isinstance(alpha, numbers.Number) or alpha != 1:
+        out = out * alpha
+
+    # A SymFloat beta adds the bias: no guard on its value.
+    if isinstance(beta, numbers.Number) and beta == 0:
         return out
-    return out + beta * self.to(out_dtype).expand_as(out)
+
+    self.expand_as(out)
+    self = self.to(out_dtype)
+    if not isinstance(beta, numbers.Number) or beta != 1:
+        self = self * beta
+
+    # out first: the add takes its strides, so the output is contiguous like eager's.
+    return out + self
 
 
 @register_decomposition(aten._addmm_activation)
@@ -6084,7 +6105,7 @@ def baddbmm(self, batch1, batch2, beta=1, alpha=1):
     result = torch.bmm(batch1, batch2)
     if not isinstance(alpha, numbers.Number) or alpha != 1:
         result = result * alpha
-    if beta == 0:
+    if isinstance(beta, numbers.Number) and beta == 0:
         return result
     if not isinstance(beta, numbers.Number) or beta != 1:
         self = self * beta
@@ -6092,21 +6113,17 @@ def baddbmm(self, batch1, batch2, beta=1, alpha=1):
 
 
 def _gemm_skipped_at_alpha_zero(alpha: NumberType, device: torch.device) -> bool:
-    """Whether eager's GEMM skips the product because alpha is the constant 0.
+    """Whether eager `baddbmm.dtype` skips the GEMM when `alpha` is constant 0.
 
-    cuBLAS does not read A and B when alpha == 0, so inf and NaN in them don't
-    reach the output:
+    CUDA's cuBLAS batched GEMM does not read `batch1` and `batch2` when
+    `alpha == 0`, so inf and NaN in them do not reach the output:
 
         alpha=0 on CUDA         True
         alpha=0 on CPU          False: eager skips it only where a BLAS GEMM
                                 serves the dtype; its fallback loop gives NaN
-        alpha=0 on XPU          False: computes 0 * (A @ B)
+        alpha=0 on XPU          False: computes 0 * (batch1 @ batch2)
         alpha a SymFloat        False: no guard on its value
-
-    CUDA only, like `tuned_addmm`'s alpha == 0 shortcut.
     """
-    # TODO: the addmm_dtype and baddbmm decompositions still multiply by alpha == 0
-    # on CUDA (0 * inf = NaN); route them through this helper.
     return isinstance(alpha, numbers.Number) and alpha == 0 and device.type == "cuda"
 
 
@@ -6133,11 +6150,10 @@ def baddbmm_dtype(
 
     if _gemm_skipped_at_alpha_zero(alpha, batch1.device):
         # Skip the GEMM like eager: inf and NaN in the batches don't propagate.
-        # bmm.dtype's meta function still checks the batches and gives the shape.
-        result_meta = torch._meta_registrations.meta_bmm_dtype(
+        output_shape = torch._meta_registrations._check_bmm_output_shape(
             batch1, batch2, out_dtype
         )
-        result = batch1.new_zeros(result_meta.shape, dtype=out_dtype)
+        result = batch1.new_zeros(output_shape, dtype=out_dtype)
     else:
         result = torch.bmm(batch1, batch2, out_dtype=out_dtype)
         if not isinstance(alpha, numbers.Number) or alpha != 1:
@@ -6153,6 +6169,7 @@ def baddbmm_dtype(
     self = self.to(out_dtype)
     if not isinstance(beta, numbers.Number) or beta != 1:
         self = self * beta
+
     # result first: the add takes its strides, so the output is contiguous like eager's.
     return result + self
 

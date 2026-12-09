@@ -2,6 +2,7 @@
 import dataclasses
 import itertools
 import logging
+import numbers
 from typing import TYPE_CHECKING
 
 import torch
@@ -597,8 +598,7 @@ def tuned_baddbmm_dtype(inp, mat1, mat2, out_dtype, *, alpha=1, beta=1, layout=N
         lambda: f"out_dtype is only supported for CPU, CUDA or XPU, but got {device_type}",
     )
 
-    # Same dtype: eager runs plain baddbmm, which scales fp16 in fp32 and
-    # truncates alpha and beta to int for int dtypes.
+    # Same dtype: run plain baddbmm to match eager (see `baddbmm_dtype`).
     if out_dtype == mat1.get_dtype():
         return lowerings[aten.baddbmm.default](
             inp, mat1, mat2, alpha=alpha, beta=beta, layout=layout
@@ -617,15 +617,15 @@ def tuned_baddbmm_dtype(inp, mat1, mat2, out_dtype, *, alpha=1, beta=1, layout=N
             )
         else:
             result = lowerings[aten.bmm](mat1, mat2, out_dtype, layout=layout)
-            if alpha != 1:
+            if not isinstance(alpha, numbers.Number) or alpha != 1:
                 result = lowerings[aten.mul](alpha, result)
 
         # beta == 0 ignores inp, NaN and inf included.
-        if beta == 0:
+        if isinstance(beta, numbers.Number) and beta == 0:
             return result
 
         inp = L.to_dtype(inp, out_dtype)
-        if beta != 1:
+        if not isinstance(beta, numbers.Number) or beta != 1:
             inp = lowerings[aten.mul](beta, inp)
         return lowerings[aten.add](result, inp)
 
