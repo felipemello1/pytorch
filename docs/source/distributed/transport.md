@@ -231,6 +231,49 @@ calls execute synchronously on the calling thread, except that
 waiting for that thread, lock acquisition, and transfer completion waits, not execution inside NIXL. Python
 cannot interrupt a blocked native call, even when it releases the GIL.
 
+### Nearest NICs
+
+By default UCX opens every NIC of the host in every process. With one process per CUDA or ROCm
+device, `nearest_nics=True` gives each process its own share of the RDMA NICs nearest to its
+device:
+
+```python
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+transport = new_transport("nixl", nearest_nics=True)
+```
+
+The option uses the transport's `device` if it has an index, otherwise the current device, so set
+the current device first.
+
+It suits jobs where all processes of a host transfer at the same time. A process that transfers
+while the others are idle gets less bandwidth than by default, because it uses only its own share.
+The transport also uses nothing but the selected NICs: UCX cannot fall back to TCP or to another
+NIC, and peers must be reachable from the selected NICs. A process that moves tensors of several
+devices should keep the default.
+
+Only active PCI NICs with the fastest link rate count. The nearest ones have the longest PCIe path
+in common with the device. On a tie, those on its NUMA node win. Devices with the same nearest NICs
+split them evenly. For example, with 2 GPUs and 5 NICs per NUMA node, each on its own PCIe root:
+
+| | NICs |
+| --- | --- |
+| Node 0 | `mlx5_0` to `mlx5_4` |
+| GPU 0 | `mlx5_0`, `mlx5_1` |
+| GPU 1 | `mlx5_2`, `mlx5_3` |
+
+If devices differ in how close their NICs are, the closest ones choose first and the others take
+NICs that are still unused. Devices share a NIC only if there are too few.
+
+`UCX_NET_DEVICES` limits the choice, for example to keep a storage NIC out. Set the same value for
+all processes of a host, so that they agree on the split:
+
+| `UCX_NET_DEVICES` | NICs to choose from |
+| --- | --- |
+| unset or `all` | all |
+| `mlx5_0:1,mlx5_2` | these two |
+| `^mlx5_4:1` | all except this one |
+| no RDMA NIC, such as `eth0`, or a range, such as `mlx5_[0-3]:1` | none; UCX applies the variable itself, and the transport logs a warning |
+
 ```{eval-rst}
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
    :members: close_async, register_storage
