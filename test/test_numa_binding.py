@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import platform
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+from threading import Thread
 from typing import Any
 from unittest import skipUnless
 from unittest.mock import MagicMock, mock_open, patch
@@ -15,8 +18,10 @@ from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs, start_pr
 from torch.distributed.elastic.multiprocessing.api import _wrap
 from torch.numa.binding import (
     _bind_all_threads_in_current_process_to_logical_cpus,
+    _bind_memory_of_current_thread_to_numa_nodes,
     _get_ranges_str_from_ints,
     _get_set_of_int_from_ranges_str,
+    _SET_MEMPOLICY_SYSCALL_NUMBERS,
     AffinityMode,
     NumaOptions,
 )
@@ -194,7 +199,7 @@ class NumaBindingTest(TestCase):
                 self._mock_num_numa_nodes += 1
             self._mock_num_sockets += 1
         self._mock_file_contents(
-            file_path="/sys/devices/system/node/possible",
+            file_path="/sys/devices/system/node/has_cpu",
             contents=f"0-{self._mock_num_numa_nodes - 1}",
         )
 
@@ -522,6 +527,31 @@ class NumaBindingTest(TestCase):
             ("numactl", "--physcpubind=48-63", "echo", "Hello, world!"),
         )
 
+    def test_socket_numa_binding_with_numa_node_without_cpus(self) -> None:
+        self._add_mock_hardware(
+            num_sockets=2,
+            num_numa_nodes_per_socket=1,
+            num_devices_per_numa_node=1,
+            num_l3_caches_per_numa_node=1,
+            num_physical_core_per_l3_cache=1,
+        )
+        # Numa node 2 only has memory, so it is not in has_cpu.
+        self._mock_file_contents(
+            file_path="/sys/devices/system/node/possible", contents="0-2"
+        )
+        self._mock_file_contents(
+            file_path="/sys/devices/system/node/node2/cpulist", contents="\n"
+        )
+
+        command_args = self._start_processes_for_str_entrypoint_and_get_command_args(
+            numa_options=NumaOptions(affinity_mode=AffinityMode.SOCKET),
+            target_local_rank=1,
+        )
+        # GPU 1 is on numa node 1, which is socket 1 by itself, with CPUs 2-3
+        self.assertEqual(
+            command_args, ("numactl", "--physcpubind=2-3", "echo", "Hello, world!")
+        )
+
     def test_exclusive_numa_binding(self) -> None:
         self._add_mock_hardware(
             num_sockets=2,
@@ -692,6 +722,95 @@ class NumaBindingTest(TestCase):
             ("numactl", "--physcpubind=0-1", "echo", "Hello, world!"),
         )
 
+    def test_bind_memory_to_numa_nodes_of_bound_cpus(self) -> None:
+        self._add_mock_hardware(
+            num_sockets=4,
+            num_numa_nodes_per_socket=2,
+            num_devices_per_numa_node=2,
+            num_l3_caches_per_numa_node=4,
+            num_physical_core_per_l3_cache=2,
+        )
+
+        # GPU 11 is on numa node 11 // 2 = 5, which is on socket 2 (numa nodes 4 and 5)
+        for affinity_mode, expected_numactl_args in (
+            (AffinityMode.NODE, ("--physcpubind=80-95", "--membind=5")),
+            (AffinityMode.SOCKET, ("--physcpubind=64-95", "--membind=4-5")),
+            (AffinityMode.EXCLUSIVE, ("--physcpubind=88-95", "--membind=5")),
+            (AffinityMode.CORE_COMPLEX, ("--physcpubind=84-87", "--membind=5")),
+        ):
+            with self.subTest(affinity_mode=affinity_mode):
+                command_args = (
+                    self._start_processes_for_str_entrypoint_and_get_command_args(
+                        numa_options=NumaOptions(
+                            affinity_mode=affinity_mode, bind_memory=True
+                        ),
+                        target_local_rank=11,
+                    )
+                )
+                self.assertEqual(
+                    command_args,
+                    ("numactl", *expected_numactl_args, "echo", "Hello, world!"),
+                )
+
+    def test_bind_memory_if_node_stored_as_minus_one(self) -> None:
+        def add_mock_socket_with_one_device() -> None:
+            self._add_mock_hardware(
+                num_sockets=1,
+                num_numa_nodes_per_socket=1,
+                num_devices_per_numa_node=1,
+                num_l3_caches_per_numa_node=1,
+                num_physical_core_per_l3_cache=1,
+            )
+
+        def get_command_args() -> tuple[str, ...]:
+            return self._start_processes_for_str_entrypoint_and_get_command_args(
+                numa_options=NumaOptions(
+                    affinity_mode=AffinityMode.NODE, bind_memory=True
+                ),
+                target_local_rank=0,
+            )
+
+        add_mock_socket_with_one_device()
+        # Overwrite the existing mock file
+        self._mock_file_contents(
+            file_path=self._get_corresponding_pci_numa_node_file_path(
+                device_properties=self._mock_get_device_properties(0)
+            ),
+            contents="-1",
+        )
+        # There is only one numa node, so GPU 0 must be on it.
+        self.assertEqual(
+            get_command_args(),
+            ("numactl", "--physcpubind=0-1", "--membind=0", "echo", "Hello, world!"),
+        )
+
+        # With two numa nodes, GPU 0 could be on either one.
+        add_mock_socket_with_one_device()
+        with self.assertRaisesRegex(RuntimeError, "does not report its NUMA node"):
+            get_command_args()
+
+    def test_callable_entrypoint_bind_memory(self) -> None:
+        self._add_mock_hardware(
+            num_sockets=4,
+            num_numa_nodes_per_socket=2,
+            num_devices_per_numa_node=2,
+            num_l3_caches_per_numa_node=4,
+            num_physical_core_per_l3_cache=2,
+        )
+
+        with patch(
+            "torch.numa.binding._bind_memory_of_current_thread_to_numa_nodes"
+        ) as bind_memory_patch:
+            for bind_memory in (False, True):
+                self._start_processes_for_callable_entrypoint_and_get_sched_setaffinity_cpus(
+                    numa_options=NumaOptions(
+                        affinity_mode=AffinityMode.NODE, bind_memory=bind_memory
+                    ),
+                    target_local_rank=11,
+                )
+        # GPU 11 is on numa node 11 // 2 = 5
+        bind_memory_patch.assert_called_once_with(numa_node_indices={5})
+
     def test_callable_entrypoint_basic(self) -> None:
         self._add_mock_hardware(
             num_sockets=4,
@@ -796,6 +915,44 @@ class NumaBindingTest(TestCase):
             self.assertNotEqual(
                 tid, 1111111, "Thread 1111111 should not have been reaffinitized"
             )
+
+
+@skipUnless(
+    platform.machine() in _SET_MEMPOLICY_SYSCALL_NUMBERS
+    and Path("/proc/thread-self/numa_maps").exists(),
+    "Need a Linux kernel with NUMA on x86_64 or aarch64",
+)
+class NumaMemoryPolicyTest(TestCase):
+    def test_binds_current_thread_and_threads_it_starts_later(self) -> None:
+        policies: dict[str, str] = {}
+        errors: list[OSError] = []
+
+        def record_policy(name: str) -> None:
+            # Each line is "<address> <policy> ...". The first mapping belongs to the
+            # Python executable, so it shows the policy of the thread.
+            numa_maps = Path("/proc/thread-self/numa_maps").read_text()
+            policies[name] = numa_maps.split(maxsplit=2)[1]
+
+        def bind_and_record() -> None:
+            try:
+                _bind_memory_of_current_thread_to_numa_nodes(numa_node_indices={0})
+            except OSError as e:
+                errors.append(e)
+                return
+            record_policy("bound thread")
+            later_thread = Thread(target=record_policy, args=("later thread",))
+            later_thread.start()
+            later_thread.join()
+
+        # Bind in a separate thread, so that the test process keeps its own policy.
+        thread = Thread(target=bind_and_record)
+        thread.start()
+        thread.join()
+        if errors and isinstance(errors[0], PermissionError):
+            self.skipTest("This container denies set_mempolicy")
+
+        self.assertEqual(errors, [])
+        self.assertEqual(policies, {"bound thread": "bind:0", "later thread": "bind:0"})
 
 
 if __name__ == "__main__":
