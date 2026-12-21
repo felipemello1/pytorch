@@ -123,7 +123,16 @@ class NumaOptions:
     - ``True``: Linux frees page cache on node 0, and the buffer stays on node 0.
 
     The limit is strict: when those nodes run out of memory, Linux kills a process instead of
-    using another node. In Docker, this option needs ``--cap-add=SYS_NICE``.
+    using another node. It replaces a memory policy that the launcher itself runs under, e.g.
+    ``numactl --interleave=all torchrun ...``. In Docker, this option needs ``--cap-add=SYS_NICE``.
+
+    Which threads are limited: in a worker started from a command, all of them. In a worker
+    started from a function, the thread that runs the function and the threads it starts, but
+    not threads that already run by then, e.g. NumPy's thread pool.
+
+    With ``should_fall_back_if_binding_fails``, a failure to bind memory also skips the CPU
+    binding. The option does not cover a system that refuses the limit to ``numactl``: a worker
+    started from a command then fails to start.
     """
 
 
@@ -373,7 +382,7 @@ def _bind_memory_of_current_thread_to_numa_nodes(
 ) -> None:
     """
     Allocate host memory only on ``numa_node_indices``, for this thread and the threads it
-    starts later. Linux cannot change the memory policy of a thread that already runs.
+    starts later. Other running threads keep their policy: a thread can only set its own.
     """
     if platform.machine() not in _SET_MEMPOLICY_SYSCALL_NUMBERS:
         raise RuntimeError(
@@ -409,11 +418,11 @@ def _get_numa_nodes_to_bind_memory_to(
 
     Example, with CPUs 0-71 on node 0 and 72-143 on node 1:
 
-        {80, 81}      -> {1}
-        {0, ..., 143} -> {0, 1}  (AffinityMode.SOCKET, both nodes on one socket)
+        {80, 81}                              -> {1}
+        {0, ..., 143}                         -> {0, 1}  (AffinityMode.SOCKET, one socket)
+        any, if the device's node is unknown  -> RuntimeError
     """
-    with open("/sys/devices/system/node/has_cpu") as f:
-        numa_nodes_with_cpus = _get_set_of_int_from_ranges_str(f.read())
+    numa_nodes_with_cpus = _get_numa_node_indices_with_cpus()
 
     # CPU affinity treats an unknown node (-1) as node 0. Doing the same for memory
     # would limit the workers of all devices to the memory of one node.
@@ -838,18 +847,15 @@ def _get_ranges_str_from_ints(ints: Iterable[int]) -> str:
     return ",".join(ranges)
 
 
-def _get_systemwide_numa_node_indices() -> set[int]:
-    with open("/sys/devices/system/node/possible") as f:
-        possible_nodes_str = f.read()
-
-    return _get_set_of_int_from_ranges_str(possible_nodes_str)
+def _get_numa_node_indices_with_cpus() -> set[int]:
+    # Some systems also have NUMA nodes without CPUs, e.g. for GPU memory.
+    with open("/sys/devices/system/node/has_cpu") as f:
+        return _get_set_of_int_from_ranges_str(f.read())
 
 
 def _get_numa_node_indices_for_socket_index(*, socket_index: int) -> set[int]:
-    systemwide_numa_node_indices = _get_systemwide_numa_node_indices()
-
     matching_numa_node_indices = set()
-    for numa_node_index in systemwide_numa_node_indices:
+    for numa_node_index in _get_numa_node_indices_with_cpus():
         arbitrary_cpu_index = _get_arbitrary_allowed_cpu_index_for_numa_node(
             numa_node_index=numa_node_index
         )

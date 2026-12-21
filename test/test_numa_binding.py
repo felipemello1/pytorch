@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,7 @@ from torch.numa.binding import (
     _bind_memory_of_current_thread_to_numa_nodes,
     _get_ranges_str_from_ints,
     _get_set_of_int_from_ranges_str,
+    _SET_MEMPOLICY_SYSCALL_NUMBERS,
     AffinityMode,
     NumaOptions,
 )
@@ -196,10 +198,6 @@ class NumaBindingTest(TestCase):
                         self._mock_num_logical_cpus += 1
                 self._mock_num_numa_nodes += 1
             self._mock_num_sockets += 1
-        self._mock_file_contents(
-            file_path="/sys/devices/system/node/possible",
-            contents=f"0-{self._mock_num_numa_nodes - 1}",
-        )
         self._mock_file_contents(
             file_path="/sys/devices/system/node/has_cpu",
             contents=f"0-{self._mock_num_numa_nodes - 1}",
@@ -527,6 +525,31 @@ class NumaBindingTest(TestCase):
             # Each numa node has 4 * 2 * 2 = 16 logical CPUs
             # Numa node 3 has CPUs 48-63
             ("numactl", "--physcpubind=48-63", "echo", "Hello, world!"),
+        )
+
+    def test_socket_numa_binding_with_numa_node_without_cpus(self) -> None:
+        self._add_mock_hardware(
+            num_sockets=2,
+            num_numa_nodes_per_socket=1,
+            num_devices_per_numa_node=1,
+            num_l3_caches_per_numa_node=1,
+            num_physical_core_per_l3_cache=1,
+        )
+        # Numa node 2 only has memory, so it is not in has_cpu.
+        self._mock_file_contents(
+            file_path="/sys/devices/system/node/possible", contents="0-2"
+        )
+        self._mock_file_contents(
+            file_path="/sys/devices/system/node/node2/cpulist", contents="\n"
+        )
+
+        command_args = self._start_processes_for_str_entrypoint_and_get_command_args(
+            numa_options=NumaOptions(affinity_mode=AffinityMode.SOCKET),
+            target_local_rank=1,
+        )
+        # GPU 1 is on numa node 1, which is socket 1 by itself, with CPUs 2-3
+        self.assertEqual(
+            command_args, ("numactl", "--physcpubind=2-3", "echo", "Hello, world!")
         )
 
     def test_exclusive_numa_binding(self) -> None:
@@ -895,7 +918,9 @@ class NumaBindingTest(TestCase):
 
 
 @skipUnless(
-    Path("/proc/thread-self/numa_maps").exists(), "Need a Linux kernel with NUMA"
+    platform.machine() in _SET_MEMPOLICY_SYSCALL_NUMBERS
+    and Path("/proc/thread-self/numa_maps").exists(),
+    "Need a Linux kernel with NUMA on x86_64 or aarch64",
 )
 class NumaMemoryPolicyTest(TestCase):
     def test_binds_current_thread_and_threads_it_starts_later(self) -> None:
