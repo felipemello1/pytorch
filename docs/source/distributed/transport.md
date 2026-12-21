@@ -231,6 +231,41 @@ calls execute synchronously on the calling thread, except that
 waiting for that thread, lock acquisition, and transfer completion waits, not execution inside NIXL. Python
 cannot interrupt a blocked native call, even when it releases the GIL.
 
+### Nearest NICs
+
+By default UCX opens every NIC of the host, so the processes of one host compete for the same
+NICs. With one process per accelerator, `nearest_nics=True` gives each process its own share of
+the RDMA NICs nearest to its accelerator:
+
+```python
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+transport = new_transport("nixl", nearest_nics=True)
+```
+
+The accelerator is the transport's `device` if it has an index, otherwise the current one, so
+set the current device first. Only active NICs with the fastest link rate count. The nearest ones
+share the longest PCIe path with the accelerator, then its NUMA node. Accelerators with the same
+nearest NICs split them. For example, with 2 GPUs and 5 NICs per NUMA node, each on its own PCIe
+root:
+
+| | NICs |
+| --- | --- |
+| Node 0 | `mlx5_0` to `mlx5_4` |
+| GPU 0 | `mlx5_0`, `mlx5_1` |
+| GPU 1 | `mlx5_2`, `mlx5_3` |
+
+`UCX_NET_DEVICES` limits the choice, for example to keep a storage NIC out:
+
+| `UCX_NET_DEVICES` | NICs to choose from |
+| --- | --- |
+| unset or `all` | all |
+| `mlx5_0:1,mlx5_2:1` | these two |
+| anything else, such as `eth0` or `^mlx5_0:1` | none; UCX applies the variable itself, and the transport warns |
+
+The transport then uses only the selected NICs: UCX cannot fall back to TCP or to another NIC, and
+peers must be reachable from the selected NICs. A process that moves tensors of several
+accelerators should keep the default.
+
 ```{eval-rst}
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
    :members: close_async, register_storage

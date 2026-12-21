@@ -1059,6 +1059,87 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
                     transport._agent.backends["UCX"], {"NET_DEVICES": "all"}
                 )
 
+    @contextmanager
+    def _accelerators_on_pci_bus_of_their_index(self, *, current_index):
+        device_module = SimpleNamespace(
+            get_device_properties=lambda index: SimpleNamespace(
+                pci_domain_id=0, pci_bus_id=index, pci_device_id=0
+            )
+        )
+        with (
+            patch.object(torch, "get_device_module", return_value=device_module),
+            patch.object(
+                torch.accelerator, "current_device_index", return_value=current_index
+            ),
+        ):
+            yield
+
+    @parametrize(
+        "net_devices,expected_options",
+        [
+            (None, {"device_list": "mlx5_0, mlx5_1"}),
+            ("all", {"device_list": "mlx5_0, mlx5_1"}),
+            ("mlx5_1:1,eth0", {"device_list": "mlx5_1"}),
+            # UCX applies these itself.
+            ("eth0", None),
+            ("^mlx5_0:1,mlx5_1:1", None),
+        ],
+    )
+    def test_nearest_nics(self, net_devices, expected_options):
+        def select(pci_address, *, allowed):
+            nics = ["mlx5_0", "mlx5_1"]
+            return [nic for nic in nics if allowed is None or nic in allowed]
+
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(_nixl, "select_nearest_nics", select),
+            self._accelerators_on_pci_bus_of_their_index(current_index=0),
+            patch.dict(os.environ),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            os.environ.pop("UCX_NET_DEVICES", None)
+            if net_devices is not None:
+                os.environ["UCX_NET_DEVICES"] = net_devices
+            with _nixl.NIXLTransport(nearest_nics=True) as transport:
+                self.assertEqual(transport._agent.backends["UCX"], expected_options)
+        has_no_effect = [w for w in caught if "has no effect" in str(w.message)]
+        self.assertEqual(len(has_no_effect), 1 if expected_options is None else 0)
+
+    @parametrize(
+        "device,expected_pci_address",
+        [
+            (None, "0000:03:00.0"),
+            ("cpu", "0000:03:00.0"),
+            ("cuda", "0000:03:00.0"),
+            ("cuda:1", "0000:01:00.0"),
+        ],
+    )
+    def test_nearest_nics_accelerator(self, device, expected_pci_address):
+        with (
+            patch.object(
+                _nixl, "select_nearest_nics", return_value=["mlx5_0"]
+            ) as select,
+            self._accelerators_on_pci_bus_of_their_index(current_index=3),
+        ):
+            _nixl._nearest_ucx_nics(None if device is None else torch.device(device))
+        self.assertEqual(select.call_args.args, (expected_pci_address,))
+
+    @parametrize(
+        "options",
+        [
+            {"plugin": "LIBFABRIC"},
+            {"backend_options": {"device_list": "mlx5_0"}},
+            {"num_threads": 2},
+        ],
+    )
+    def test_nearest_nics_rejects_conflicting_options(self, options):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            self.assertRaises(ValueError),
+        ):
+            _nixl.NIXLTransport(nearest_nics=True, **options)
+
     def test_empty_view_and_replaced_storage(self):
         tensor = torch.ones(8)
         first, second, source, remote = self.registered_pair(tensor)

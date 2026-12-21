@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import os
 import time
 import uuid
@@ -30,6 +31,7 @@ from .._api import (
     Transport,
     Work,
 )
+from .._topology import select_nearest_nics
 from .._work import _FutureWork, _validate_timeout, wait_all
 from ._memory import (
     _Registration,
@@ -49,6 +51,8 @@ if TYPE_CHECKING:
 
     from .._api import Memory, Storage
 
+
+logger = logging.getLogger(__name__)
 
 # Fits every NIXL network plugin: GPUNetIO caps a notification, including the
 # sender's name, at 8 KiB.
@@ -71,6 +75,52 @@ def _load_backend() -> Any:
         return import_module("nixl")
     except (ImportError, OSError) as error:
         raise RuntimeError("NIXL transport requires the nixl package") from error
+
+
+def _nearest_ucx_nics(device: torch.device | None) -> list[str]:
+    """NICs nearest to ``device``, or to the current accelerator if it has no index.
+
+    ``UCX_NET_DEVICES`` limits the choice:
+
+        unset, "all"              every active NIC
+        "mlx5_0:1,mlx5_5:1"       mlx5_0 and mlx5_5
+        "eth0", "^mlx5_0:1"       none: returns [], so UCX applies the variable itself
+    """
+    if device is None or device.type == "cpu" or device.index is None:
+        index = torch.accelerator.current_device_index()
+    else:
+        index = device.index
+
+    accelerator = torch.accelerator.current_accelerator()
+    properties = torch.get_device_module(accelerator).get_device_properties(index)
+    # The format of sysfs, e.g. "0000:dc:00.0".
+    pci_address = (
+        f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}"
+        f":{properties.pci_device_id:02x}.0"
+    )
+
+    net_devices = os.environ.get("UCX_NET_DEVICES", "all")
+    allowed = None
+    if net_devices.startswith("^"):
+        allowed = set()
+    elif net_devices != "all":
+        # NIXL can only select port 1 of a NIC.
+        allowed = {
+            name.removesuffix(":1")
+            for name in net_devices.split(",")
+            if name.endswith(":1")
+        }
+
+    nics = select_nearest_nics(pci_address, allowed=allowed)
+    if nics:
+        logger.info("NIXL transport for accelerator %d uses NICs %s", index, nics)
+    else:
+        warnings.warn(
+            "nearest_nics=True has no effect: found no active RDMA NIC with "
+            f"UCX_NET_DEVICES={net_devices!r}",
+            stacklevel=3,
+        )
+    return nics
 
 
 def _agent_name(name: str | bytes) -> str:
@@ -170,11 +220,15 @@ class NIXLTransport(Transport):
 
     Backend options accepted by :func:`new_transport` include ``plugin="UCX"``,
     ``agent_name=None``, ``num_threads=0``, ``capture_telemetry=False``,
-    ``backend_options=None``, and ``timeout=30.0``.
+    ``backend_options=None``, ``nearest_nics=False``, and ``timeout=30.0``.
     ``backend_options`` maps plugin parameter names to strings and is forwarded
     to NIXL's ``create_backend``. NIXL is an optional dependency, imported only
     when selected. Transfers require registered views; raw tensors are rejected
     rather than allocated or registered implicitly.
+
+    By default UCX opens every NIC of the host in every process. ``nearest_nics=True`` opens
+    only the RDMA NICs nearest to ``device``, or to the current accelerator if ``device`` has
+    no index; see "Nearest NICs" in the transport docs.
 
     Storage plugins such as ``POSIX``, ``GDS``, ``GDS_MT``, and ``OBJ`` move
     registered tensors to and from files or objects registered with
@@ -205,6 +259,7 @@ class NIXLTransport(Transport):
         num_threads: int = 0,
         capture_telemetry: bool = False,
         backend_options: dict[str, str] | None = None,
+        nearest_nics: bool = False,
         timeout: float = 30.0,
     ) -> None:
         super().__init__(device)
@@ -215,7 +270,7 @@ class NIXLTransport(Transport):
         if num_threads < 0:
             raise ValueError("num_threads must be nonnegative")
         _validate_timeout(timeout)
-        if backend_options and num_threads:
+        if (backend_options or nearest_nics) and num_threads:
             raise ValueError(
                 "set plugin thread parameters in backend_options, not num_threads"
             )
@@ -224,7 +279,18 @@ class NIXLTransport(Transport):
             for key, value in backend_options.items()
         ):
             raise TypeError("backend_options must map strings to strings")
+        if nearest_nics:
+            if plugin.upper() != "UCX":
+                raise ValueError(f"nearest_nics requires plugin='UCX', not {plugin!r}")
+            if backend_options and "device_list" in backend_options:
+                raise ValueError("set nearest_nics or device_list, not both")
         backend = _load_backend()
+        if nearest_nics and (nics := _nearest_ucx_nics(self.device)):
+            # NIXL splits on ", " and adds the port: "mlx5_0" becomes "mlx5_0:1".
+            backend_options = {
+                **(backend_options or {}),
+                "device_list": ", ".join(nics),
+            }
         self._plugin = plugin.upper()
         config = backend.nixl_agent_config(
             backends=[] if backend_options else [self._plugin],
