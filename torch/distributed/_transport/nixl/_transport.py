@@ -78,21 +78,35 @@ def _load_backend() -> Any:
 
 
 def _nearest_ucx_nics(device: torch.device | None) -> list[str]:
-    """NICs nearest to ``device``, or to the current accelerator if it has no index.
+    """NICs nearest to ``device``, or to the current device if it has no index.
 
-    ``UCX_NET_DEVICES`` limits the choice:
+    ``UCX_NET_DEVICES`` limits the choice, by the rules of UCX:
 
         unset, "all"              every active NIC
-        "mlx5_0:1,mlx5_5:1"       mlx5_0 and mlx5_5
-        "eth0", "^mlx5_0:1"       none: returns [], so UCX applies the variable itself
+        "mlx5_0:1,mlx5_5"         mlx5_0 and mlx5_5
+        "^mlx5_0:1,mlx5_5"        every active NIC except mlx5_0 and mlx5_5
+        "eth0", "mlx5_[0-3]:1"    none: returns [], so UCX applies the variable itself
     """
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None or accelerator.type != "cuda":
+        raise ValueError(
+            "nearest_nics=True needs the PCI address of a CUDA or ROCm device, but the "
+            f"accelerator is {accelerator}"
+        )
+
     if device is None or device.type == "cpu" or device.index is None:
-        index = torch.accelerator.current_device_index()
+        index = torch.cuda.current_device()
+        local_rank = os.environ.get("LOCAL_RANK", "0")
+        if index == 0 and local_rank != "0" and torch.cuda.device_count() > 1:
+            logger.warning(
+                "nearest_nics=True selects the NICs of device 0, but LOCAL_RANK is %s. If "
+                "this process uses another device, call torch.cuda.set_device first.",
+                local_rank,
+            )
     else:
         index = device.index
 
-    accelerator = torch.accelerator.current_accelerator()
-    properties = torch.get_device_module(accelerator).get_device_properties(index)
+    properties = torch.cuda.get_device_properties(index)
     # The format of sysfs, e.g. "0000:dc:00.0".
     pci_address = (
         f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}"
@@ -100,25 +114,32 @@ def _nearest_ucx_nics(device: torch.device | None) -> list[str]:
     )
 
     net_devices = os.environ.get("UCX_NET_DEVICES", "all")
-    allowed = None
-    if net_devices.startswith("^"):
-        allowed = set()
-    elif net_devices != "all":
-        # NIXL can only select port 1 of a NIC.
-        allowed = {
-            name.removesuffix(":1")
-            for name in net_devices.split(",")
-            if name.endswith(":1")
-        }
+    if "[" in net_devices:
+        logger.warning(
+            "nearest_nics=True has no effect: it cannot read the range in "
+            "UCX_NET_DEVICES=%s. List the NICs one by one.",
+            net_devices,
+        )
+        return []
 
-    nics = select_nearest_nics(pci_address, allowed=allowed)
+    # A name without a port means every port, and NIXL can only select port 1.
+    listed = {
+        name.removesuffix(":1") for name in net_devices.removeprefix("^").split(",")
+    }
+
+    def is_allowed(nic: str) -> bool:
+        if net_devices.startswith("^"):
+            return nic not in listed
+        return net_devices == "all" or nic in listed
+
+    nics = select_nearest_nics(pci_address, is_allowed=is_allowed)
     if nics:
-        logger.info("NIXL transport for accelerator %d uses NICs %s", index, nics)
+        logger.info("NIXL transport for device %d uses NICs %s", index, nics)
     else:
-        warnings.warn(
-            "nearest_nics=True has no effect: found no active RDMA NIC with "
-            f"UCX_NET_DEVICES={net_devices!r}",
-            stacklevel=3,
+        logger.warning(
+            "nearest_nics=True has no effect: this host has no active RDMA NIC that "
+            "UCX_NET_DEVICES=%s allows",
+            net_devices,
         )
     return nics
 
@@ -227,8 +248,8 @@ class NIXLTransport(Transport):
     rather than allocated or registered implicitly.
 
     By default UCX opens every NIC of the host in every process. ``nearest_nics=True`` opens
-    only the RDMA NICs nearest to ``device``, or to the current accelerator if ``device`` has
-    no index; see "Nearest NICs" in the transport docs.
+    only the RDMA NICs nearest to ``device``, or to the current device if ``device`` has no
+    index. It needs CUDA or ROCm; see "Nearest NICs" in the transport docs.
 
     Storage plugins such as ``POSIX``, ``GDS``, ``GDS_MT``, and ``OBJ`` move
     registered tensors to and from files or objects registered with
@@ -285,7 +306,8 @@ class NIXLTransport(Transport):
             if backend_options and "device_list" in backend_options:
                 raise ValueError("set nearest_nics or device_list, not both")
         backend = _load_backend()
-        if nearest_nics and (nics := _nearest_ucx_nics(self.device)):
+        nics = _nearest_ucx_nics(self.device) if nearest_nics else []
+        if nics:
             # NIXL splits on ", " and adds the port: "mlx5_0" becomes "mlx5_0:1".
             backend_options = {
                 **(backend_options or {}),
@@ -304,7 +326,15 @@ class NIXLTransport(Transport):
             agent_name or f"torch-{uuid.uuid4().hex}", config
         )
         if backend_options:
-            self._agent.create_backend(self._plugin, dict(backend_options))
+            try:
+                self._agent.create_backend(self._plugin, dict(backend_options))
+            except Exception as error:
+                if nics:
+                    error.add_note(
+                        f"nearest_nics=True selected the NICs {nics}. If UCX cannot use one "
+                        f"of them, exclude it, e.g. UCX_NET_DEVICES=^{nics[0]}:1."
+                    )
+                raise
         if self._plugin not in self._agent.backends:
             raise RuntimeError(f"NIXL plugin {self._plugin!r} is unavailable")
         self._timeout = timeout

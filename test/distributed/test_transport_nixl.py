@@ -1060,51 +1060,57 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
                 )
 
     @contextmanager
-    def _accelerators_on_pci_bus_of_their_index(self, *, current_index):
-        device_module = SimpleNamespace(
-            get_device_properties=lambda index: SimpleNamespace(
-                pci_domain_id=0, pci_bus_id=index, pci_device_id=0
-            )
-        )
+    def _cuda_devices_on_pci_bus_of_their_index(self, *, current_device=0, env=None):
+        def get_device_properties(index):
+            return SimpleNamespace(pci_domain_id=0, pci_bus_id=index, pci_device_id=0)
+
         with (
-            patch.object(torch, "get_device_module", return_value=device_module),
             patch.object(
-                torch.accelerator, "current_device_index", return_value=current_index
+                torch.accelerator,
+                "current_accelerator",
+                return_value=torch.device("cuda"),
             ),
+            patch.object(torch.cuda, "current_device", return_value=current_device),
+            patch.object(torch.cuda, "device_count", return_value=4),
+            patch.object(torch.cuda, "get_device_properties", get_device_properties),
+            patch.dict(os.environ),
         ):
+            for name in ("UCX_NET_DEVICES", "LOCAL_RANK"):
+                os.environ.pop(name, None)
+            os.environ.update(env or {})
             yield
 
     @parametrize(
-        "net_devices,expected_options",
+        "net_devices,expected_nics",
         [
-            (None, {"device_list": "mlx5_0, mlx5_1"}),
-            ("all", {"device_list": "mlx5_0, mlx5_1"}),
-            ("mlx5_1:1,eth0", {"device_list": "mlx5_1"}),
-            # UCX applies these itself.
+            (None, "mlx5_0, mlx5_1, mlx5_2"),
+            ("all", "mlx5_0, mlx5_1, mlx5_2"),
+            ("mlx5_1:1,mlx5_2,eth0", "mlx5_1, mlx5_2"),
+            ("^mlx5_0:1,mlx5_1", "mlx5_2"),
+            # Left to UCX.
             ("eth0", None),
-            ("^mlx5_0:1,mlx5_1:1", None),
+            ("mlx5_0:2", None),
+            ("mlx5_[0-1]:1", None),
+            ("^mlx5_[0-1]:1", None),
         ],
     )
-    def test_nearest_nics(self, net_devices, expected_options):
-        def select(pci_address, *, allowed):
-            nics = ["mlx5_0", "mlx5_1"]
-            return [nic for nic in nics if allowed is None or nic in allowed]
+    def test_nearest_nics(self, net_devices, expected_nics):
+        def select(pci_address, *, is_allowed):
+            return [nic for nic in ("mlx5_0", "mlx5_1", "mlx5_2") if is_allowed(nic)]
 
+        env = {} if net_devices is None else {"UCX_NET_DEVICES": net_devices}
+        expect_logs = self.assertNoLogs if expected_nics else self.assertLogs
         with (
             patch.object(_nixl, "_load_backend", return_value=self.backend()),
             patch.object(_nixl, "select_nearest_nics", select),
-            self._accelerators_on_pci_bus_of_their_index(current_index=0),
-            patch.dict(os.environ),
-            warnings.catch_warnings(record=True) as caught,
+            self._cuda_devices_on_pci_bus_of_their_index(env=env),
+            expect_logs(_nixl.logger, "WARNING"),
+            _nixl.NIXLTransport(nearest_nics=True) as transport,
         ):
-            warnings.simplefilter("always")
-            os.environ.pop("UCX_NET_DEVICES", None)
-            if net_devices is not None:
-                os.environ["UCX_NET_DEVICES"] = net_devices
-            with _nixl.NIXLTransport(nearest_nics=True) as transport:
-                self.assertEqual(transport._agent.backends["UCX"], expected_options)
-        has_no_effect = [w for w in caught if "has no effect" in str(w.message)]
-        self.assertEqual(len(has_no_effect), 1 if expected_options is None else 0)
+            self.assertEqual(
+                transport._agent.backends["UCX"],
+                {"device_list": expected_nics} if expected_nics else None,
+            )
 
     @parametrize(
         "device,expected_pci_address",
@@ -1115,15 +1121,50 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             ("cuda:1", "0000:01:00.0"),
         ],
     )
-    def test_nearest_nics_accelerator(self, device, expected_pci_address):
+    def test_nearest_nics_device(self, device, expected_pci_address):
         with (
             patch.object(
                 _nixl, "select_nearest_nics", return_value=["mlx5_0"]
             ) as select,
-            self._accelerators_on_pci_bus_of_their_index(current_index=3),
+            self._cuda_devices_on_pci_bus_of_their_index(current_device=3),
         ):
             _nixl._nearest_ucx_nics(None if device is None else torch.device(device))
         self.assertEqual(select.call_args.args, (expected_pci_address,))
+
+    def test_nearest_nics_warns_if_set_device_was_not_called(self):
+        def select_nics(device, local_rank):
+            with self._cuda_devices_on_pci_bus_of_their_index(
+                env={"LOCAL_RANK": local_rank}
+            ):
+                _nixl._nearest_ucx_nics(device)
+
+        with patch.object(_nixl, "select_nearest_nics", return_value=["mlx5_0"]):
+            with self.assertLogs(_nixl.logger, "WARNING") as logs:
+                select_nics(None, local_rank="2")
+            self.assertIn("LOCAL_RANK is 2", logs.output[0])
+            with self.assertNoLogs(_nixl.logger, "WARNING"):
+                select_nics(None, local_rank="0")
+                select_nics(torch.device("cuda", 0), local_rank="2")
+
+    def test_nearest_nics_requires_cuda(self):
+        for accelerator in (None, torch.device("xpu")):
+            with (
+                patch.object(
+                    torch.accelerator, "current_accelerator", return_value=accelerator
+                ),
+                self.assertRaisesRegex(ValueError, "CUDA or ROCm"),
+            ):
+                _nixl._nearest_ucx_nics(None)
+
+    def test_backend_failure_names_the_selected_nics(self):
+        with (
+            patch.object(_nixl, "_load_backend", return_value=self.backend()),
+            patch.object(_nixl, "_nearest_ucx_nics", return_value=["mlx5_7"]),
+            patch.object(_Agent, "create_backend", side_effect=RuntimeError("failed")),
+            self.assertRaisesRegex(RuntimeError, "failed") as raised,
+        ):
+            _nixl.NIXLTransport(nearest_nics=True)
+        self.assertIn("mlx5_7", raised.exception.__notes__[0])
 
     @parametrize(
         "options",
