@@ -212,6 +212,8 @@ class HeuristicType(Enum):
 class AutotuneHint(Enum):
     ONE_ELEMENT_PER_THREAD = 0
     SCALAR_ACCUMULATORS = 1
+    # Set with compute_tiling_strategy's [rows, cols] split: try one whole row per program
+    ONE_ROW_PER_PROGRAM = 2
 
     # Triton codegen tries to codegen set of AutotuneHints.
     # Enum.__repr__ looks like "<AutotuneHint.ELEMENTS_PER_WARP_32: 0>""
