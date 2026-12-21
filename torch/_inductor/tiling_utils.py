@@ -236,6 +236,67 @@ def find_coalesced_var(
     return None
 
 
+def find_row_split_vars(
+    analysis: "CoalesceVarAnalysis",
+) -> tuple[sympy.Symbol, sympy.Symbol] | None:
+    """
+    Return (outer, inner) index vars to tile as [rows, inner] when 1D tiling would
+    recompute the row of every load with a division.
+
+    Example: a bf16 cat along dim 1 of rows with 128, 128, 512, 512, 4, 4 columns
+        out [T, 1288]
+        1D: x // 1288 and x % 1288 per element, then 6 masked loads   ALU-bound
+        2D: y = row, x = column; row offsets are computed per row      HBM-bound
+
+    Returns None unless all of these hold (thresholds measured on GB300):
+        - a pointwise kernel with all memory coalesced
+        - inner range R static, not a power of two, 512 <= R <= TRITON_MAX_BLOCK["X"]
+        - no read can iterate (outer, inner) as one flat dim: 1D divides by R per load
+        - at least 4 such loads: with 2-3, 1D is HBM-bound and 2D is no faster
+    """
+    from torch._inductor.runtime.hints import TRITON_MAX_BLOCK
+
+    norm_read_writes = analysis.norm_read_writes
+    index_vars = list(norm_read_writes.index_vars)
+    var_ranges = norm_read_writes.var_ranges
+    if (
+        norm_read_writes.reduce_vars
+        or analysis.uncoalesced_addrs
+        or len(index_vars) < 2
+    ):
+        return None
+
+    outer, inner = index_vars[-2:]
+    row_numel = var_ranges[inner]
+    if not isinstance(row_numel, (int, sympy.Integer)):
+        return None
+    row_numel = int(row_numel)
+    if (
+        row_numel & (row_numel - 1) == 0
+        or not 512 <= row_numel <= TRITON_MAX_BLOCK["X"]
+    ):
+        return None
+
+    num_unmergeable_loads = 0
+    for memory_expr, buf_names in norm_read_writes.reads.items():
+        if get_score(memory_expr, var_ranges, buf_names) == 0:
+            continue
+
+        # A load walks (outer, inner) as one flat dim iff
+        # stride(outer) == row_numel * stride(inner).
+        subs = dict.fromkeys(var_ranges, 0)
+        base = sympy_subs(memory_expr, subs)
+        inner_stride = sympy_subs(memory_expr, {**subs, inner: 1}) - base
+        outer_stride = sympy_subs(memory_expr, {**subs, outer: 1}) - base
+        if get_hint(outer_stride - row_numel * inner_stride) == 0:
+            return None
+        num_unmergeable_loads += len(buf_names)
+
+    if num_unmergeable_loads < 4:
+        return None
+    return outer, inner
+
+
 def has_indirect_access(memory_expr: sympy.Expr) -> bool:
     """
     Check if this memory expression has any indirect indexing.

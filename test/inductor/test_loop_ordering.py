@@ -2277,6 +2277,28 @@ class TestTiling(TestCase):
         FileCheck().check_dag("ynumel").check_dag("xnumel").run(code[0])
         self.assertEqual(out, f(*inps))
 
+    @parametrize("widths", ([512, 512, 264], [128, 128, 512, 512, 4, 4]))
+    @parametrize("dynamic_rows", (False, True))
+    def test_cat_non_pow2_rows(self, widths, dynamic_rows):
+        # 1D tiling would compute x // 1288 and x % 1288 for each of the cat's loads.
+        # With 4+ loads, find_row_split_vars tiles [rows, 1288] instead (CUDA only).
+        inps = [
+            torch.randn(64, w, device=GPU_TYPE, dtype=torch.bfloat16) for w in widths
+        ]
+        if dynamic_rows:
+            for inp in inps:
+                torch._dynamo.mark_dynamic(inp, 0)
+
+        def f(*xs):
+            return torch.cat(xs, dim=1)
+
+        out, code = run_and_get_code(torch.compile(f), *inps)
+        if len(widths) >= 4 and GPU_TYPE == "cuda" and torch.version.hip is None:
+            FileCheck().check("ynumel").check_not("% 1288").run(code[0])
+        else:
+            FileCheck().check_not("ynumel").run(code[0])
+        self.assertEqual(out, f(*inps), atol=0, rtol=0)
+
     def test_penalized_small_dim(self):
         x = torch.rand([2000, 1], device=GPU_TYPE)
         y = torch.rand([4, 1], device=GPU_TYPE).T

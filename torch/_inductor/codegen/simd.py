@@ -6957,6 +6957,35 @@ class SIMDScheduling(BaseScheduling):
                 ),
             )
 
+        # Coalescing scores 1D and [rows, cols] alike, but 1D can recompute each load's
+        # row with a division per element (e.g. a cat along a non-power-of-two dim).
+        # find_row_split_vars' thresholds were measured on CUDA only.
+        from torch._inductor.tiling_utils import find_row_split_vars
+
+        device = next(
+            node.get_device()
+            for node in node_schedule
+            if isinstance(node, scheduler.BaseSchedulerNode)
+        )
+        if (
+            device is not None
+            and device.type == "cuda"
+            and torch.version.hip is None
+            and get_max_tiles(default=3) >= 2
+            and (row_split_vars := find_row_split_vars(coalesce_analysis))
+        ):
+            pw = process_node_vars(row_split_vars, is_pointwise=True)
+            red = process_node_vars(is_pointwise=False)
+            row_tiling = cls.create_tiling(pw.splits, red.splits)
+            if cls.tiling_is_compatible(
+                node_schedule, pointwise_numel, reduction_numel, row_tiling
+            ):
+                return make_selection(
+                    row_tiling,
+                    cls.create_tiling(pw.split_scores, red.split_scores),
+                    pw.coalesced_memory + red.coalesced_memory,
+                )
+
         # apply penalty for longer tilings that don't increase score much
         for cand, tiling_score, coalesced_memory in sorted(tilings, key=score_mod):
             if (
