@@ -325,6 +325,8 @@ performance by binding worker processes to CPUs near their assigned GPUs. Use th
 
     torchrun --numa-binding=node --nproc-per-node=8 train.py
 
+Add ``--numa-bind-memory`` to also keep each worker's host memory on the NUMA nodes of its CPUs.
+
 See :ref:`numa-api` for more details.
 
 Important Notices
@@ -750,6 +752,15 @@ def get_args_parser() -> ArgumentParser:
     )
 
     parser.add_argument(
+        "--numa-bind-memory",
+        "--numa_bind_memory",
+        action=check_env,
+        help="With --numa-binding, also allocate each worker's host memory only on the NUMA nodes of "
+        "its CPUs. When those nodes run out of memory, Linux kills a process instead of using "
+        "another node.",
+    )
+
+    parser.add_argument(
         "--signals-to-handle",
         "--signals_to_handle",
         action=env,
@@ -1021,10 +1032,15 @@ def config_from_args(args) -> tuple[LaunchConfig, Callable | str, list[str]]:
         tee=Std.from_str(args.tee),
         local_ranks_filter=ranks,
     )
+    if args.numa_bind_memory and args.numa_binding is None:
+        raise ValueError("--numa-bind-memory requires --numa-binding")
     numa_options = (
         None
         if args.numa_binding is None
-        else _NumaOptions(affinity_mode=_AffinityMode(args.numa_binding))
+        else _NumaOptions(
+            affinity_mode=_AffinityMode(args.numa_binding),
+            bind_memory=args.numa_bind_memory,
+        )
     )
 
     config = LaunchConfig(

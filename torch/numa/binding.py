@@ -16,9 +16,14 @@ Alternatively, pass :class:`NumaOptions` to ``LaunchConfig``
 when using ``elastic_launch``.
 
 See :class:`AffinityMode` for available binding modes.
+
+By default only CPUs are bound. To also keep host memory on the local NUMA nodes, add
+``--numa-bind-memory``; see :attr:`NumaOptions.bind_memory`.
 """
 
+import ctypes
 import os
+import platform
 import shutil
 import traceback
 from collections import defaultdict
@@ -39,6 +44,11 @@ __all__ = [
 ]
 
 logger = getLogger(__name__)
+
+# From linux/mempolicy.h: allocate only on the given nodes.
+_MPOL_BIND = 2
+# glibc has no wrapper for set_mempolicy, and syscall numbers differ per architecture.
+_SET_MEMPOLICY_SYSCALL_NUMBERS = {"x86_64": 238, "aarch64": 237}
 
 
 class AffinityMode(str, Enum):
@@ -101,6 +111,21 @@ class NumaOptions:
     to mitigate crash risk while conducting mass rollouts of NUMA binding.
     """
 
+    bind_memory: bool = False
+    """
+    If ``True``, each worker process also allocates host memory only on the NUMA nodes of the
+    CPUs it is bound to (``MPOL_BIND``).
+
+    **Ex.:** A worker is bound to the CPUs of NUMA node 0, and reading a checkpoint filled node 0
+    with page cache. The worker now allocates a pinned buffer:
+
+    - ``False``: Linux may place the buffer on node 1, so copies to the device cross sockets.
+    - ``True``: Linux frees page cache on node 0, and the buffer stays on node 0.
+
+    The limit is strict: when those nodes run out of memory, Linux kills a process instead of
+    using another node. In Docker, this option needs ``--cap-add=SYS_NICE``.
+    """
+
 
 def _maybe_wrap_command_args_with_numa_binding(
     command_args: tuple[str, ...],
@@ -109,11 +134,12 @@ def _maybe_wrap_command_args_with_numa_binding(
     numa_options: NumaOptions | None,
 ) -> tuple[str, ...]:
     """
-    Wraps command arguments with numactl to apply NUMA CPU binding.
+    Wraps command arguments with numactl to apply NUMA binding.
 
     This function prepends numactl with appropriate CPU affinity flags to the
-    provided command arguments, binding the process to CPUs associated with
-    the specified accelerator device's NUMA node.
+    provided command arguments, binding the process to CPUs (and, with
+    ``bind_memory``, host memory) associated with the specified accelerator
+    device's NUMA node.
 
     Args:
         command_args: The original command arguments to wrap.
@@ -141,9 +167,16 @@ def _maybe_wrap_command_args_with_numa_binding(
             numa_options=numa_options,
         )
 
+        memory_numa_node_indices = None
+        if numa_options.bind_memory:
+            memory_numa_node_indices = _get_numa_nodes_to_bind_memory_to(
+                device_index=device_index, logical_cpu_indices=logical_cpu_indices
+            )
+
         wrapped_command_args = _assemble_numactl_command_args(
             original_command_args=command_args,
             logical_cpu_indices=logical_cpu_indices,
+            memory_numa_node_indices=memory_numa_node_indices,
         )
         signpost_event(
             category="numa_binding",
@@ -171,11 +204,12 @@ def _maybe_wrap_with_numa_binding(
     numa_options: NumaOptions | None,
 ) -> Callable[_TParams, _TReturn]:
     """
-    Wraps a function to apply NUMA CPU binding before execution.
+    Wraps a function to apply NUMA binding before execution.
 
     This decorator applies NUMA CPU affinity to all threads in the current process
     before calling the wrapped function, binding them to CPUs associated with the
-    specified accelerator device's NUMA node.
+    specified accelerator device's NUMA node. With ``bind_memory``, it also binds the
+    host memory of the current thread and of the threads it starts later.
 
     Args:
         func: The function to wrap with NUMA binding.
@@ -216,6 +250,13 @@ def _maybe_apply_numa_binding_to_current_process(
             numa_options=numa_options,
         )
 
+        if numa_options.bind_memory:
+            _bind_memory_of_current_thread_to_numa_nodes(
+                numa_node_indices=_get_numa_nodes_to_bind_memory_to(
+                    device_index=device_index, logical_cpu_indices=logical_cpu_indices
+                )
+            )
+
         _bind_all_threads_in_current_process_to_logical_cpus(
             logical_cpu_indices=logical_cpu_indices
         )
@@ -234,11 +275,21 @@ def _maybe_apply_numa_binding_to_current_process(
 
 
 def _assemble_numactl_command_args(
-    *, original_command_args: tuple[str, ...], logical_cpu_indices: set[int]
+    *,
+    original_command_args: tuple[str, ...],
+    logical_cpu_indices: set[int],
+    memory_numa_node_indices: set[int] | None,
 ) -> tuple[str, ...]:
+    memory_args: tuple[str, ...] = ()
+    if memory_numa_node_indices is not None:
+        memory_args = (
+            f"--membind={_get_ranges_str_from_ints(memory_numa_node_indices)}",
+        )
+
     return (
         "numactl",
         f"--physcpubind={_get_ranges_str_from_ints(logical_cpu_indices)}",
+        *memory_args,
         *original_command_args,
     )
 
@@ -315,6 +366,75 @@ def _bind_all_threads_in_current_process_to_logical_cpus(
         except Exception:
             # Thread may have exited or otherwise become invalid
             pass
+
+
+def _bind_memory_of_current_thread_to_numa_nodes(
+    *, numa_node_indices: set[int]
+) -> None:
+    """
+    Allocate host memory only on ``numa_node_indices``, for this thread and the threads it
+    starts later. Linux cannot change the memory policy of a thread that already runs.
+    """
+    if platform.machine() not in _SET_MEMPOLICY_SYSCALL_NUMBERS:
+        raise RuntimeError(
+            f"Binding memory is not supported on {platform.machine()!r}, only on "
+            f"{sorted(_SET_MEMPOLICY_SYSCALL_NUMBERS)}"
+        )
+
+    # The kernel reads the mask, one bit per node, in 64-bit words.
+    num_mask_bits = (max(numa_node_indices) // 64 + 1) * 64
+    mask = sum(1 << numa_node_index for numa_node_index in numa_node_indices)
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    failed = libc.syscall(
+        ctypes.c_long(_SET_MEMPOLICY_SYSCALL_NUMBERS[platform.machine()]),
+        ctypes.c_long(_MPOL_BIND),
+        ctypes.c_char_p(mask.to_bytes(num_mask_bits // 8, "little")),
+        # The kernel uses one bit less than this size.
+        ctypes.c_ulong(num_mask_bits + 1),
+    )
+    if failed:
+        error_number = ctypes.get_errno()
+        raise OSError(
+            error_number,
+            f"set_mempolicy failed for {numa_node_indices=}: {os.strerror(error_number)}",
+        )
+
+
+def _get_numa_nodes_to_bind_memory_to(
+    *, device_index: int, logical_cpu_indices: set[int]
+) -> set[int]:
+    """
+    Get the NUMA nodes that contain ``logical_cpu_indices``.
+
+    Example, with CPUs 0-71 on node 0 and 72-143 on node 1:
+
+        {80, 81}      -> {1}
+        {0, ..., 143} -> {0, 1}  (AffinityMode.SOCKET, both nodes on one socket)
+    """
+    with open("/sys/devices/system/node/has_cpu") as f:
+        numa_nodes_with_cpus = _get_set_of_int_from_ranges_str(f.read())
+
+    # CPU affinity treats an unknown node (-1) as node 0. Doing the same for memory
+    # would limit the workers of all devices to the memory of one node.
+    if (
+        len(numa_nodes_with_cpus) > 1
+        and _get_reported_numa_node_index_for_device_index(device_index=device_index)
+        < 0
+    ):
+        raise RuntimeError(
+            f"Cannot bind memory for {device_index=}: the system does not report its NUMA node, "
+            f"and there are {len(numa_nodes_with_cpus)} NUMA nodes with CPUs."
+        )
+
+    return {
+        numa_node_index
+        for numa_node_index in numa_nodes_with_cpus
+        if logical_cpu_indices
+        & _get_cpu_indices_for_numa_node_MAYBE_NOT_ALLOWED(
+            numa_node_index=numa_node_index
+        )
+    }
 
 
 def _get_logical_cpus_to_bind_to(
@@ -593,6 +713,19 @@ def _get_device_count() -> int:
 
 
 def _get_numa_node_index_for_device_index(*, device_index: int) -> int:
+    # In systems with only one NUMA node, this will
+    # often be saved as -1. In those cases, there is obviously
+    # at least one numa node, 0, so we use that.
+    return max(
+        _get_reported_numa_node_index_for_device_index(device_index=device_index), 0
+    )
+
+
+def _get_reported_numa_node_index_for_device_index(*, device_index: int) -> int:
+    """
+    Returns:
+        The device's NUMA node, or -1 if the system does not know it.
+    """
     if not torch.accelerator.is_available():
         raise RuntimeError("No accelerator available for NUMA binding")
     acc = torch.accelerator.current_accelerator()
@@ -608,10 +741,7 @@ def _get_numa_node_index_for_device_index(*, device_index: int) -> int:
 
     pci_numa_node_absolute_path = f"/sys/bus/pci/devices/{pci_addr}/numa_node"
     with open(pci_numa_node_absolute_path) as f:
-        # In systems with only one NUMA node, this will
-        # often be saved as -1. In those cases, there is obviously
-        # at least one numa node, 0, so we use that.
-        return max(int(f.read().strip()), 0)
+        return int(f.read().strip())
 
 
 def _get_device_indices_for_numa_node(*, numa_node_index: int) -> set[int]:

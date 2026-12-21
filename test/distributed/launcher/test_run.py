@@ -28,6 +28,7 @@ from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs
 from torch.distributed.elastic.multiprocessing.errors import ChildFailedError
 from torch.distributed.elastic.utils import get_socket_with_port
 from torch.distributed.elastic.utils.distributed import get_free_port
+from torch.numa.binding import AffinityMode, NumaOptions
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -500,6 +501,23 @@ class ElasticLaunchTest(TestCase):
         self.assertEqual(20, max_nodes)
         with self.assertRaises(RuntimeError):
             launch.parse_min_max_nnodes("2:20:30")
+
+    def test_numa_bind_memory(self):
+        def get_numa_options(*flags):
+            args = launch.parse_args([*flags, "train.py"])
+            config, _, _ = launch.config_from_args(args)
+            return config.numa_options
+
+        self.assertEqual(
+            get_numa_options("--numa-binding=node"),
+            NumaOptions(affinity_mode=AffinityMode.NODE),
+        )
+        self.assertEqual(
+            get_numa_options("--numa-binding=node", "--numa-bind-memory"),
+            NumaOptions(affinity_mode=AffinityMode.NODE, bind_memory=True),
+        )
+        with self.assertRaisesRegex(ValueError, "requires --numa-binding"):
+            get_numa_options("--numa-bind-memory")
 
     @patch("torch.distributed.launcher.api.LocalElasticAgent")
     def test_launch_shutdown(self, agent_mock_cls):
