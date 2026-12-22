@@ -121,15 +121,15 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
     ):
         one_row_configs: list[Config] = []
         if AutotuneHint.ONE_ROW_PER_PROGRAM in inductor_meta.get("autotune_hints", ()):
-            # 16-32 elements per thread. Built directly because triton_config raises
-            # blocks of 128+ elements to 4 warps.
+            # 32 elements per thread (rows have over 512 elements, so XBLOCK >= 1024).
+            # Built directly because triton_config raises blocks of 128+ elements to 4 warps.
             # TODO: launch the rows on grid axis 0 when x has one block. They go on
             # axes 1 and 2 today, which costs ~6%. It needs a change to the grid codegen.
             xblock = size_hints["x"]
             one_row_configs.append(
                 Config(
                     {"XBLOCK": xblock, "YBLOCK": 1},
-                    num_warps=max(1, xblock // 1024),
+                    num_warps=xblock // 1024,
                     num_stages=1,
                 )
             )

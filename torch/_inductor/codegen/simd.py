@@ -6993,9 +6993,15 @@ class SIMDScheduling(BaseScheduling):
                     cand.tiling == default_tiling
                     and cls.supports_row_split_tiling
                     and get_max_tiles(default=3) >= 2
-                    and (row_split_vars := find_row_split_vars(coalesce_analysis))
-                    and V.graph.get_current_device_or_throw().type == "cuda"
                     and torch.version.hip is None
+                    # A cat along the last dim loads each input under a mask
+                    and any(
+                        node._body.has_op("masked")
+                        for node in node_schedule
+                        if isinstance(node, scheduler.SchedulerNode)
+                    )
+                    and V.graph.get_current_device_or_throw().type == "cuda"
+                    and (row_split_vars := find_row_split_vars(coalesce_analysis))
                 ):
                     pw = process_node_vars(row_split_vars, is_pointwise=True)
                     red = process_node_vars(is_pointwise=False)

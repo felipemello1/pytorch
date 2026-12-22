@@ -2317,25 +2317,35 @@ class TestTiling(TestCase):
 
         out, code = run_and_get_code(torch.compile(f), *inps)
         self.assertEqual(out, f(*inps), atol=0, rtol=0)
-        FileCheck().check("ynumel = 64").check("xnumel = 46080").run(code[0])
+        FileCheck().check_not("ONE_ROW_PER_PROGRAM").run(code[0])
 
     def test_row_split_skips_memory_bound_kernels(self):
-        # Both read 2+ elements per output element, so 1D is bound by memory
-        def add_slices(y, *xs):
-            return y[:, :1288] + y[:, 1288:2576] + y[:, 2576:3864] + y[:, 3864:]
+        def add_slices(x):
+            return x[:, :1288] + x[:, 1288:2576] + x[:, 2576:3864] + x[:, 3864:]
 
-        def cat_plus_slice(y, *xs):
-            return torch.cat(xs, dim=1) + y[:, :1288]
+        # 9 overlapping loads of one buffer
+        def stencil(x):
+            return F.avg_pool2d(x[None], kernel_size=3, stride=1)
 
-        y = torch.randn(64, 5152, device=GPU_TYPE)
-        xs = [
-            torch.randn(64, width, device=GPU_TYPE)
-            for width in (128, 128, 512, 512, 4, 4)
-        ]
-        for f in (add_slices, cat_plus_slice):
-            out, code = run_and_get_code(torch.compile(f), y, *xs)
-            self.assertEqual(out, f(y, *xs))
-            FileCheck().check_not("ynumel").run(code[0])
+        def cat_plus_slice(x, *xs):
+            return torch.cat(xs, dim=1) + x[:, :1288]
+
+        # One masked load, and 5 loads of one value per row that are not cat inputs
+        def scaled_pad(x, *scales):
+            a, b, c, d, e = scales
+            return F.pad(x, (0, 288)) * a + b * c + d * e
+
+        cat_widths = (128, 128, 512, 512, 4, 4)
+        for f, widths in (
+            (add_slices, (5152,)),
+            (stencil, (1290,)),
+            (cat_plus_slice, (2048, *cat_widths)),
+            (scaled_pad, (1000, 1, 1, 1, 1, 1)),
+        ):
+            inps = [torch.randn(64, width, device=GPU_TYPE) for width in widths]
+            out, code = run_and_get_code(torch.compile(f), *inps)
+            self.assertEqual(out, f(*inps))
+            FileCheck().check_not("ONE_ROW_PER_PROGRAM").run(code[0])
 
     @unittest.skipIf(torch.version.hip, "ROCm keeps the flat tiling")
     @parametrize("autotune", (False, True))

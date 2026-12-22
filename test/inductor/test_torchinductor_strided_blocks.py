@@ -2503,7 +2503,9 @@ class GridSplitFeatureTest(InductorTestCase):
         scheduling.kernel_type.return_value.codegen_kernel.return_value = (
             "benchmark source"
         )
-        scheduling.get_tiling_and_scores.return_value = ({"x": 4, "r0_": 16}, None)
+        scheduling.select_tiling_with_memory.return_value = mock.Mock(
+            tiling={"x": 4, "r0_": 16}, tiling_scores=None, autotune_hints=()
+        )
         scheduling._collect_config_patches.return_value = {}
 
         with config.patch("triton.coalesce_tiling_analysis", False):

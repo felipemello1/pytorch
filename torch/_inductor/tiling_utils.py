@@ -262,6 +262,9 @@ def find_row_split_vars(
               4 loads, R = 516:  4 * 516 / 1024 = 2.0    1D is faster
           3 * XBLOCK is enough if rows are aligned to less than 8 bytes: each masked load
           then moves 4 bytes at a time, and 1D needs index math for every 4 bytes
+
+    A load counts as masked if its buffer is smaller than the range it covers, so a cat of
+    narrow slices of wide tensors stays 1D.
     """
     norm_read_writes = analysis.norm_read_writes
     index_vars = list(norm_read_writes.index_vars)
@@ -318,7 +321,8 @@ def find_row_split_vars(
     for buf_name, buf_range_numel in range_numel.items():
         buf_numel = get_hint(sympy_product(V.graph.get_buffer(buf_name).get_size()))
         num_elements_read += min(buf_numel, buf_range_numel)
-        # The loads cover more than the buffer holds, so they are masked, like a cat's
+        # The loads cover more than the buffer holds: masked like a cat's, or overlapping
+        # like a stencil's (the caller skips kernels with no masked op)
         if buf_numel < buf_range_numel:
             num_masked_loads += num_loads[buf_name]
 
@@ -326,10 +330,10 @@ def find_row_split_vars(
     if num_elements_read >= 2 * numel:
         return None
 
-    # A load of one value per row is a one-column cat input if the other loads leave
-    # its column out. Otherwise it is an operand such as the scale in cat(xs) * scale.
+    # A load of one value per row is a one-column cat input if it completes the rows of
+    # the other loads. Otherwise it is an operand such as the scale in cat(xs) * scale.
     num_rows = numel // row_numel
-    if num_elements_read + num_one_per_row_loads * num_rows <= numel:
+    if num_elements_read + num_one_per_row_loads * num_rows == numel:
         num_masked_loads += num_one_per_row_loads
 
     has_narrow_loads = any(
