@@ -2319,28 +2319,38 @@ class TestTiling(TestCase):
         self.assertEqual(out, f(*inps), atol=0, rtol=0)
         FileCheck().check_not("ONE_ROW_PER_PROGRAM").run(code[0])
 
-    def test_row_split_skips_memory_bound_kernels(self):
+    def test_row_split_skips_other_kernels(self):
         def add_slices(x):
             return x[:, :1288] + x[:, 1288:2576] + x[:, 2576:3864] + x[:, 3864:]
 
         # 9 overlapping loads of one buffer
-        def stencil(x):
+        def pool(x):
             return F.avg_pool2d(x[None], kernel_size=3, stride=1)
+
+        # The same loads, each under a mask
+        def padded_pool(x):
+            return F.avg_pool2d(x[None], kernel_size=3, stride=1, padding=(1, 0))
+
+        # The pool's kernel reads the cat's output
+        def pool_of_cat(x, y):
+            return F.avg_pool2d(torch.cat([x, y], dim=1)[None], kernel_size=3, stride=1)
 
         def cat_plus_slice(x, *xs):
             return torch.cat(xs, dim=1) + x[:, :1288]
 
-        # One masked load, and 5 loads of one value per row that are not cat inputs
-        def scaled_pad(x, *scales):
+        # 2 masked loads, and 5 loads of one value per row that are not cat inputs
+        def scaled_padded_cat(x, y, *scales):
             a, b, c, d, e = scales
-            return F.pad(x, (0, 288)) * a + b * c + d * e
+            return F.pad(torch.cat([x, y], dim=1), (0, 288)) * a + b * c + d * e
 
         cat_widths = (128, 128, 512, 512, 4, 4)
         for f, widths in (
             (add_slices, (5152,)),
-            (stencil, (1290,)),
+            (pool, (1290,)),
+            (padded_pool, (1290,)),
+            (pool_of_cat, (700, 590)),
             (cat_plus_slice, (2048, *cat_widths)),
-            (scaled_pad, (1000, 1, 1, 1, 1, 1)),
+            (scaled_padded_cat, (500, 500, 1, 1, 1, 1, 1)),
         ):
             inps = [torch.randn(64, width, device=GPU_TYPE) for width in widths]
             out, code = run_and_get_code(torch.compile(f), *inps)

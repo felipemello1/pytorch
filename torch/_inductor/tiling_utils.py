@@ -263,6 +263,9 @@ def find_row_split_vars(
           3 * XBLOCK is enough if rows are aligned to less than 8 bytes: each masked load
           then moves 4 bytes at a time, and 1D needs index math for every 4 bytes
 
+    The caller must first check that the kernel computes a cat: by size alone, the
+    overlapping loads of a pool look the same as a cat's.
+
     A load counts as masked if its buffer is smaller than the range it covers, so a cat of
     narrow slices of wide tensors stays 1D.
     """
@@ -321,8 +324,7 @@ def find_row_split_vars(
     for buf_name, buf_range_numel in range_numel.items():
         buf_numel = get_hint(sympy_product(V.graph.get_buffer(buf_name).get_size()))
         num_elements_read += min(buf_numel, buf_range_numel)
-        # The loads cover more than the buffer holds: masked like a cat's, or overlapping
-        # like a stencil's (the caller skips kernels with no masked op)
+        # In a cat, loads that cover more than their buffer holds are masked
         if buf_numel < buf_range_numel:
             num_masked_loads += num_loads[buf_name]
 

@@ -6738,6 +6738,26 @@ class SIMDScheduling(BaseScheduling):
 
         return ranked_tilings
 
+    @staticmethod
+    def _computes_cat(node: scheduler.SchedulerNode) -> bool:
+        """
+        Whether the node computes an aten.cat. A node that reads a cat's output also has
+        the cat in its origins.
+
+        Example: avg_pool2d(cat([x, y], 1), 3) is two kernels
+            buf0  origins {cat}         reads x, y   computes the cat
+            buf1  origins {pool, cat}   reads buf0   does not: buf0 has the cat already
+        """
+        read_origins = OrderedSet(
+            origin
+            for dep in node.read_writes.reads
+            for origin in V.graph.get_buffer(dep.name).origins
+        )
+        return any(
+            origin.target is torch.ops.aten.cat.default
+            for origin in node.node.origins - read_origins
+        )
+
     @classmethod
     def compute_tiling_strategy(
         cls,
@@ -6994,9 +7014,9 @@ class SIMDScheduling(BaseScheduling):
                     and cls.supports_row_split_tiling
                     and get_max_tiles(default=3) >= 2
                     and torch.version.hip is None
-                    # A cat along the last dim loads each input under a mask
+                    # Only a cat's loads read separate columns; a pool's overlap
                     and any(
-                        node._body.has_op("masked")
+                        cls._computes_cat(node)
                         for node in node_schedule
                         if isinstance(node, scheduler.SchedulerNode)
                     )
