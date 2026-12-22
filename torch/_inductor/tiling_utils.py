@@ -11,6 +11,8 @@ import sympy
 import torch
 from torch._dynamo.utils import counters
 from torch._inductor.dependencies import index_vars_no_squeeze, ReadWrites
+from torch._inductor.runtime.hints import TRITON_MAX_BLOCK
+from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.utils import sympy_product, sympy_subs
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Identity
@@ -234,6 +236,124 @@ def find_coalesced_var(
         variables[v] = 0
 
     return None
+
+
+def find_row_split_vars(
+    analysis: "CoalesceVarAnalysis",
+) -> tuple[sympy.Symbol, sympy.Symbol] | None:
+    """
+    Return the (outer, inner) index vars to tile as [rows, cols] when a flat 1D kernel
+    would be bound by index math instead of memory: a cat of many inputs along the last dim.
+
+    Example: a bf16 cat of [T, 128], [T, 128], [T, 512], [T, 512], [T, 4], [T, 4]
+        out [T, 1288]
+        1D: each element computes row = x // 1288, col = x % 1288 and 6 row offsets
+        2D: y = row, x = col; each row computes its 6 row offsets once
+
+    Returns None unless all of these hold (thresholds measured on GB300):
+        - a pointwise kernel with all memory coalesced
+        - cols R is static, not a power of two, and 512 <= R <= TRITON_MAX_BLOCK["X"]
+        - no load is contiguous across rows: 1D reads it at a flat x
+        - at most 1 element read per output element, as in a cat: `cat(xs) + y` moves more
+          memory per element, and 2D was faster or slower depending on T
+        - masked loads * R >= 3.5 * XBLOCK, where XBLOCK is R rounded up to a power of
+          two. Each masked load costs 1D index math, and 2D leaves the lanes past R idle:
+              6 loads, R = 1288: 6 * 1288 / 2048 = 3.8   2D is faster
+              4 loads, R = 516:  4 * 516 / 1024 = 2.0    1D is faster
+          3 * XBLOCK is enough if rows are aligned to less than 8 bytes: each masked load
+          then moves 4 bytes at a time, and 1D needs index math for every 4 bytes
+
+    The caller must first check that the kernel computes a cat: by size alone, the
+    overlapping loads of a pool look the same as a cat's.
+
+    Buffers count as read in full, so a cat of slices that leave out part of a tensor
+    stays 1D.
+    """
+    norm_read_writes = analysis.norm_read_writes
+    index_vars = list(norm_read_writes.index_vars)
+    var_ranges = norm_read_writes.var_ranges
+    if (
+        norm_read_writes.reduce_vars
+        or any(
+            addr.free_symbols & var_ranges.keys() for addr in analysis.uncoalesced_addrs
+        )
+        or len(index_vars) < 2
+    ):
+        return None
+
+    outer, inner = index_vars[-2:]
+    row_numel = var_ranges[inner]
+    # TODO: split symbolic R too. It needs its own thresholds: a symbolic divisor
+    # costs more than a constant one.
+    if not isinstance(row_numel, (int, sympy.Integer)):
+        return None
+    row_numel = int(row_numel)
+    if (
+        row_numel & (row_numel - 1) == 0
+        or not 512 <= row_numel <= TRITON_MAX_BLOCK["X"]
+    ):
+        return None
+
+    origin = dict.fromkeys(var_ranges, 0)
+    num_one_per_row_loads = 0
+    num_loads: Counter[str] = Counter()
+    # Size of the index ranges that a buffer's loads cover, before masking
+    range_numel: Counter[str] = Counter()
+    for memory_expr, buf_names in norm_read_writes.reads.items():
+        # A 0-d tensor is read at a constant address
+        if not memory_expr.free_symbols & var_ranges.keys():
+            continue
+
+        start = sympy_subs(memory_expr, origin)
+        inner_stride = sympy_subs(memory_expr, {**origin, inner: 1}) - start
+        outer_stride = sympy_subs(memory_expr, {**origin, outer: 1}) - start
+
+        if get_hint(inner_stride) == 0:
+            num_one_per_row_loads += len(buf_names)
+            continue
+
+        if get_hint(outer_stride - row_numel * inner_stride) == 0:
+            return None
+
+        for buf_name in buf_names:
+            num_loads[buf_name] += 1
+            range_numel[buf_name] += get_score(memory_expr, var_ranges, buf_names)
+
+    numel = get_hint(sympy_product(var_ranges.values()))
+    num_masked_loads = 0
+    num_elements_read = 0
+    for buf_name, buf_range_numel in range_numel.items():
+        buf_numel = get_hint(sympy_product(V.graph.get_buffer(buf_name).get_size()))
+        # Every row reads the same few elements of a [R] vector: too little to count
+        if buf_range_numel >= numel:
+            num_elements_read += min(buf_numel, buf_range_numel)
+
+        # In a cat, loads that cover more than their buffer holds are masked
+        if buf_numel < buf_range_numel:
+            num_masked_loads += num_loads[buf_name]
+
+    if num_elements_read > numel:
+        return None
+
+    # A load of one value per row is a one-column cat input if it completes the rows of
+    # the other loads. Otherwise it is an operand such as the scale in cat(xs) * scale.
+    num_rows = numel // row_numel
+    if num_elements_read + num_one_per_row_loads * num_rows == numel:
+        num_masked_loads += num_one_per_row_loads
+
+    has_narrow_loads = any(
+        row_numel * V.graph.get_dtype(buf_name).itemsize % 8 != 0
+        for buf_names in norm_read_writes.writes.values()
+        for buf_name in buf_names
+    )
+    min_load_ratio = 3 if has_narrow_loads else 3.5
+    if num_masked_loads * row_numel < min_load_ratio * next_power_of_2(row_numel):
+        return None
+
+    # TODO: copy each cat input with its own load and store. When rows are not 16-byte
+    # aligned (R = 1030 in bf16), masked loads move 2 elements at a time and this
+    # tiling is up to 2x slower than such a copy. It needs a new kind of combo kernel.
+    return outer, inner
 
 
 def has_indirect_access(memory_expr: sympy.Expr) -> bool:

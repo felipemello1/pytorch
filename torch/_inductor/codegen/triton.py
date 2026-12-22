@@ -4035,7 +4035,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._op_trace_symbol_counts: collections.Counter[str] = collections.Counter()
 
         # A set of autotuning hints to pass as part of triton_meta
-        self.autotune_hints = OrderedSet[AutotuneHint]()
+        self.autotune_hints = OrderedSet[AutotuneHint](self.features.autotune_hints)
         # Whether a device assert can fail on the generated inputs of the
         # compile-time autotune block, so that the block must not launch it.
         self.asserts_need_real_inputs = False
@@ -9975,6 +9975,7 @@ class TritonScheduling(SIMDScheduling):
     """Scheduling backend for Triton kernel code generation."""
 
     supports_sub_parent_epilogue = True
+    supports_row_split_tiling = True
     kernel_type: type[Any] = TritonKernel
     backend_features = OrderedSet(
         [

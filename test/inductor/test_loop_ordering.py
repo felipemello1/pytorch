@@ -18,6 +18,8 @@ from torch._inductor.codegen.simd import MemoryCoalescing, SIMDScheduling
 from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.graph import GraphLowering
 from torch._inductor.invert_expr_analysis import generate_inverse_formula
+from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties, TileHint
+from torch._inductor.runtime.triton_heuristics import pointwise
 from torch._inductor.scheduler import (
     _iter_loop_state_nodes,
     _LoopMutationTracker,
@@ -2276,6 +2278,119 @@ class TestTiling(TestCase):
         out, code = run_and_get_code(f_c, *inps)
         FileCheck().check_dag("ynumel").check_dag("xnumel").run(code[0])
         self.assertEqual(out, f(*inps))
+
+    @parametrize(
+        "widths",
+        ([512, 512, 264], [128, 128, 512, 512, 4, 4], [128, 128, 128, 128, 1, 1]),
+    )
+    @parametrize("dynamic_rows", (False, True))
+    def test_cat_non_pow2_rows(self, widths, dynamic_rows):
+        # A 1D kernel computes x // sum(widths) and x % sum(widths) on every element.
+        # With 6 inputs, find_row_split_vars tiles [rows, sum(widths)] instead.
+        inps = [
+            torch.randn(64, width, device=GPU_TYPE, dtype=torch.bfloat16)
+            for width in widths
+        ]
+        if dynamic_rows:
+            for inp in inps:
+                torch._dynamo.mark_dynamic(inp, 0)
+        # A 0-d input is read at a constant address and must not disable the split
+        scale = torch.tensor(0.5, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def f(scale, *xs):
+            return torch.cat(xs, dim=1) * scale
+
+        out, code = run_and_get_code(torch.compile(f), scale, *inps)
+        self.assertEqual(out, f(scale, *inps), atol=0, rtol=0)
+        if len(widths) == 6 and GPU_TYPE == "cuda" and torch.version.hip is None:
+            FileCheck().check("AutotuneHint.ONE_ROW_PER_PROGRAM").check(
+                "ynumel"
+            ).check_not(f"% {sum(widths)}").run(code[0])
+
+    def test_row_split_keeps_better_tiling(self):
+        # d is contiguous along dim 0, so [64, 48 * 960] beats [64 * 48, 960]
+        inps = [torch.randn(64, 48, 240, device=GPU_TYPE) for _ in range(3)]
+        inps.append(torch.randn(48, 240, 64, device=GPU_TYPE))
+
+        def f(a, b, c, d):
+            return torch.cat([a, b, c, d.permute(2, 0, 1)], dim=2)
+
+        out, code = run_and_get_code(torch.compile(f), *inps)
+        self.assertEqual(out, f(*inps), atol=0, rtol=0)
+        FileCheck().check_not("ONE_ROW_PER_PROGRAM").run(code[0])
+
+    def test_row_split_skips_other_kernels(self):
+        def add_slices(x):
+            return x[:, :1288] + x[:, 1288:2576] + x[:, 2576:3864] + x[:, 3864:]
+
+        # 9 overlapping loads of one buffer
+        def pool(x):
+            return F.avg_pool2d(x[None], kernel_size=3, stride=1)
+
+        # The same loads, each under a mask
+        def padded_pool(x):
+            return F.avg_pool2d(x[None], kernel_size=3, stride=1, padding=(1, 0))
+
+        # Reads one element per output element, like a cat
+        def same_size_pool(x, y):
+            return F.max_pool2d((x + y)[None], kernel_size=3, stride=1, padding=1)
+
+        # The pool is its own kernel, but the cat is in its origins too
+        def same_size_pool_of_cat(x, y):
+            cat = torch.cat([x, y], dim=1)
+            return F.avg_pool2d(cat[None], kernel_size=3, stride=1, padding=1)
+
+        # One kernel: the slices overlap, so each of the cat's inputs is loaded 6 times
+        def shifted_slices_of_cat(x, y):
+            cat = torch.cat([x, y], dim=1)
+            return sum(cat[:, i : i + 1288] for i in range(6))
+
+        def cat_plus_slice(x, *xs):
+            return torch.cat(xs, dim=1) + x[:, :1288]
+
+        # 2 masked loads, and 5 loads of one value per row that are not cat inputs
+        def scaled_padded_cat(x, y, *scales):
+            a, b, c, d, e = scales
+            return F.pad(torch.cat([x, y], dim=1), (0, 288)) * a + b * c + d * e
+
+        cat_widths = (128, 128, 512, 512, 4, 4)
+        for f, widths in (
+            (add_slices, (5152,)),
+            (pool, (1290,)),
+            (padded_pool, (1290,)),
+            (same_size_pool, (1288, 1288)),
+            (same_size_pool_of_cat, (700, 588)),
+            (shifted_slices_of_cat, (700, 593)),
+            (cat_plus_slice, (2048, *cat_widths)),
+            (scaled_padded_cat, (500, 500, 1, 1, 1, 1, 1)),
+        ):
+            inps = [torch.randn(64, width, device=GPU_TYPE) for width in widths]
+            out, code = run_and_get_code(torch.compile(f), *inps)
+            self.assertEqual(out, f(*inps))
+            FileCheck().check_not("ONE_ROW_PER_PROGRAM").run(code[0])
+
+    @unittest.skipIf(torch.version.hip, "ROCm keeps the flat tiling")
+    @parametrize("autotune", (False, True))
+    @parametrize("tile_hint", (TileHint.SQUARE, TileHint.DEFAULT))
+    def test_row_split_one_row_config(self, autotune, tile_hint):
+        device = DeviceProperties("cuda", 0, 128, cc=90, warp_size=32)
+
+        def config_blocks(autotune_hints):
+            configs = pointwise(
+                size_hints={"x": 2048, "y": 64},
+                triton_meta={"device": device},
+                tile_hint=tile_hint,
+                inductor_meta={
+                    "autotune_pointwise": autotune,
+                    "deterministic": True,
+                    "autotune_hints": autotune_hints,
+                },
+                return_configs=True,
+            )
+            return [(c.kwargs["YBLOCK"], c.kwargs["XBLOCK"]) for c in configs]
+
+        self.assertNotIn((1, 2048), config_blocks(()))
+        self.assertIn((1, 2048), config_blocks((AutotuneHint.ONE_ROW_PER_PROGRAM,)))
 
     def test_penalized_small_dim(self):
         x = torch.rand([2000, 1], device=GPU_TYPE)

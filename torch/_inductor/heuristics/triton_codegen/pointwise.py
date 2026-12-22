@@ -14,7 +14,7 @@ from torch._inductor.heuristics.registry import (
     CodegenConfigHeuristics,
     register_codegen_heuristic,
 )
-from torch._inductor.runtime.hints import TileHint, TRITON_MAX_BLOCK
+from torch._inductor.runtime.hints import AutotuneHint, TileHint, TRITON_MAX_BLOCK
 
 
 if TYPE_CHECKING:
@@ -119,14 +119,29 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
     def _configs_2d(
         self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
     ):
+        one_row_configs: list[Config] = []
+        if AutotuneHint.ONE_ROW_PER_PROGRAM in inductor_meta.get("autotune_hints", ()):
+            # 32 elements per thread (rows have over 512 elements, so XBLOCK >= 1024).
+            # Built directly because triton_config raises blocks of 128+ elements to 4 warps.
+            # TODO: launch the rows on grid axis 0 when x has one block. They go on
+            # axes 1 and 2 today, which costs ~6%. It needs a change to the grid codegen.
+            xblock = size_hints["x"]
+            one_row_configs.append(
+                Config(
+                    {"XBLOCK": xblock, "YBLOCK": 1},
+                    num_warps=xblock // 1024,
+                    num_stages=1,
+                )
+            )
+
         if (
             not inductor_meta.get("autotune_pointwise", True)
-            or tile_hint == TileHint.SQUARE
+            or (tile_hint == TileHint.SQUARE and not one_row_configs)
         ) and not (
             inductor_meta.get("max_autotune")
             or inductor_meta.get("max_autotune_pointwise")
         ):
-            return [triton_config_fn(size_hints, 32, 32)]
+            return one_row_configs or [triton_config_fn(size_hints, 32, 32)]
         return [
             triton_config_fn(size_hints, 32, 32),
             triton_config_fn(size_hints, 64, 64),  # ~8% better for fp16
@@ -135,6 +150,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             triton_config_fn(size_hints, bs, 1),
             triton_config_fn(size_hints, 1, bs),
             *hinted_configs,
+            *one_row_configs,
         ]
 
     def _configs_3d(

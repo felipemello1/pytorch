@@ -47,7 +47,7 @@ from ..optimize_indexing import (
     indexing_dtype_strength_reduction,
 )
 from ..runtime.coordinate_descent_tuner import CoordescTuner
-from ..runtime.hints import DeviceProperties, InductorMeta
+from ..runtime.hints import AutotuneHint, DeviceProperties, InductorMeta
 from ..runtime.runtime_utils import (
     ceildiv,
     green_text,
@@ -3142,6 +3142,8 @@ class SIMDScheduling(BaseScheduling):
 
     kernel_type: type[Any] = SIMDKernel  # override in subclass
     supports_sub_parent_epilogue = False
+    # Whether compute_tiling_strategy may use find_row_split_vars' [rows, cols] tiling
+    supports_row_split_tiling = False
 
     def group_fn(self, sizes):
         return tuple(V.graph.sizevars.simplify(sympy_product(s)) for s in sizes)
@@ -5242,15 +5244,17 @@ class SIMDScheduling(BaseScheduling):
         is computed before codegen.
         """
         with V.graph.sizevars.optimization_hint_overrides(optimization_hint_overrides):
-            tiling, tiling_score = self.get_tiling_and_scores(
+            selection = self.select_tiling_with_memory(
                 kernel_features.node_schedule,
                 kernel_features.numel,
                 kernel_features.reduction_numel,
                 kernel_features.coalesce_analysis,
             )
+            tiling = selection.tiling
+            kernel_features.autotune_hints = selection.autotune_hints
             kernel_kwargs: dict[str, Any] = {
                 "features": kernel_features,
-                "tiling_scores": tiling_score,
+                "tiling_scores": selection.tiling_scores,
             }
             if index_dtype is not None:
                 kernel_kwargs["override_index_dtype"] = index_dtype
@@ -6157,12 +6161,14 @@ class SIMDScheduling(BaseScheduling):
             node_schedule = features.indexing_node_schedule
             tiling_scores = None
             if per_subkernel_blocks:
-                tiling, tiling_scores = self.get_tiling_and_scores(
+                selection = self.select_tiling_with_memory(
                     features.node_schedule,
                     numel,
                     rnumel,
                     features.coalesce_analysis,
                 )
+                tiling, tiling_scores = selection.tiling, selection.tiling_scores
+                features.autotune_hints = selection.autotune_hints
             else:
                 tiling = self.select_tiling(features.node_schedule, numel, rnumel)
             is_persistent_reduction = (
@@ -6732,6 +6738,26 @@ class SIMDScheduling(BaseScheduling):
 
         return ranked_tilings
 
+    @staticmethod
+    def _computes_cat(node: scheduler.SchedulerNode) -> bool:
+        """
+        Whether the node computes an aten.cat. A node that reads a cat's output also has
+        the cat in its origins.
+
+        Example: avg_pool2d(cat([x, y], 1), 3) is two kernels
+            buf0  origins {cat}         reads x, y   computes the cat
+            buf1  origins {pool, cat}   reads buf0   does not: buf0 has the cat already
+        """
+        read_origins = OrderedSet(
+            origin
+            for dep in node.read_writes.reads
+            for origin in V.graph.get_buffer(dep.name).origins
+        )
+        return any(
+            origin.target is torch.ops.aten.cat.default
+            for origin in node.node.origins - read_origins
+        )
+
     @classmethod
     def compute_tiling_strategy(
         cls,
@@ -6743,6 +6769,8 @@ class SIMDScheduling(BaseScheduling):
         """
         Generates a tiling, and a score of each tile according to each tile's coalesced memory accesses.
         """
+        from torch._inductor.tiling_utils import find_row_split_vars
+
         tiling_var: sympy.Expr | None = (
             None
             if not coalesce_analysis.suggested_split
@@ -6947,6 +6975,7 @@ class SIMDScheduling(BaseScheduling):
             tiling: dict[str, sympy.Expr],
             tiling_score: immutable_dict[str, sympy.Expr],
             coalesced_memory: int,
+            autotune_hints: tuple[AutotuneHint, ...] = (),
         ) -> _TilingSelection:
             return _TilingSelection(
                 tiling,
@@ -6955,6 +6984,7 @@ class SIMDScheduling(BaseScheduling):
                     coalesced=coalesced_memory,
                     uncoalesced=max(total_memory - coalesced_memory, 0),
                 ),
+                autotune_hints,
             )
 
         # apply penalty for longer tilings that don't increase score much
@@ -6975,6 +7005,36 @@ class SIMDScheduling(BaseScheduling):
                         torch._inductor.config.triton.max_tiles,
                     )
                     continue
+
+                # The score counts memory only: it misses the row and column math that
+                # the flat tiling adds to every element. ROCm keeps the flat tiling:
+                # find_row_split_vars' thresholds were measured on GB300.
+                if (
+                    cand.tiling == default_tiling
+                    and cls.supports_row_split_tiling
+                    and get_max_tiles(default=3) >= 2
+                    and torch.version.hip is None
+                    # Only a cat's loads read separate columns; a pool's overlap
+                    and any(
+                        cls._computes_cat(node)
+                        for node in node_schedule
+                        if isinstance(node, scheduler.SchedulerNode)
+                    )
+                    and V.graph.get_current_device_or_throw().type == "cuda"
+                    and (row_split_vars := find_row_split_vars(coalesce_analysis))
+                ):
+                    pw = process_node_vars(row_split_vars, is_pointwise=True)
+                    red = process_node_vars(is_pointwise=False)
+                    row_tiling = cls.create_tiling(pw.splits, red.splits)
+                    if cls.tiling_is_compatible(
+                        node_schedule, pointwise_numel, reduction_numel, row_tiling
+                    ):
+                        return make_selection(
+                            row_tiling,
+                            cls.create_tiling(pw.split_scores, red.split_scores),
+                            pw.coalesced_memory + red.coalesced_memory,
+                            (AutotuneHint.ONE_ROW_PER_PROGRAM,),
+                        )
 
                 return make_selection(cand.tiling, tiling_score, coalesced_memory)
 
@@ -7295,21 +7355,22 @@ class SIMDScheduling(BaseScheduling):
 
                 features.coalesce_analysis = analyze_memory_coalescing_for_nodes(nodes)
             node_schedule = features.indexing_node_schedule
-            tiling, tiling_scores = self.get_tiling_and_scores(
+            selection = self.select_tiling_with_memory(
                 features.node_schedule,
                 features.numel,
                 features.reduction_numel,
                 features.coalesce_analysis,
             )
+            features.autotune_hints = selection.autotune_hints
             kernel_kwargs: dict[str, Any] = {}
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(
-                tiling,
+                selection.tiling,
                 features=features,
-                tiling_scores=tiling_scores,
+                tiling_scores=selection.tiling_scores,
                 **kernel_kwargs,
             )
             self.codegen_node_schedule_with_kernel(node_schedule, kernel)
@@ -7380,6 +7441,8 @@ class _TilingSelection:
     tiling_scores: dict[str, sympy.Expr] | None
     # None when the tiling was forced or fell back, so memory was never scored.
     memory: MemoryCoalescing | None
+    # Configs that this tiling needs, passed to the kernel's autotuning.
+    autotune_hints: tuple[AutotuneHint, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)

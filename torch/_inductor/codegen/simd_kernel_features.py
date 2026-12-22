@@ -16,7 +16,7 @@ from ...utils._sympy.functions import FloorDiv, Min, ModularIndexing
 from ...utils._sympy.symbol import make_symbol, SymT
 from .. import config, ir
 from ..dependencies import Dep, extract_loop_body_with_args, MemoryDep
-from ..runtime.hints import ReductionHint
+from ..runtime.hints import AutotuneHint, ReductionHint
 from ..runtime.runtime_utils import next_power_of_2
 from ..runtime.tiling import get_pointwise_prefixes
 from ..scheduler import grid_split_factors, SchedulerNode
@@ -129,6 +129,8 @@ class SIMDKernelFeatures:
         self._stats_cache: dict[tuple[sympy.Expr, ...], MemoryStats] = {}
         self.coalesce_analysis = coalesce_analysis
         self.tiling_scores = tiling_scores
+        # Configs that the selected tiling needs (see _TilingSelection)
+        self.autotune_hints: tuple[AutotuneHint, ...] = ()
 
     def with_tiling_scores(
         self, tiling_scores: dict[str, sympy.Expr] | None
