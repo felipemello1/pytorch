@@ -2331,9 +2331,19 @@ class TestTiling(TestCase):
         def padded_pool(x):
             return F.avg_pool2d(x[None], kernel_size=3, stride=1, padding=(1, 0))
 
-        # The pool's kernel reads the cat's output
-        def pool_of_cat(x, y):
-            return F.avg_pool2d(torch.cat([x, y], dim=1)[None], kernel_size=3, stride=1)
+        # Reads one element per output element, like a cat
+        def same_size_pool(x, y):
+            return F.max_pool2d((x + y)[None], kernel_size=3, stride=1, padding=1)
+
+        # The pool is its own kernel, but the cat is in its origins too
+        def same_size_pool_of_cat(x, y):
+            cat = torch.cat([x, y], dim=1)
+            return F.avg_pool2d(cat[None], kernel_size=3, stride=1, padding=1)
+
+        # One kernel: the slices overlap, so each of the cat's inputs is loaded 6 times
+        def shifted_slices_of_cat(x, y):
+            cat = torch.cat([x, y], dim=1)
+            return sum(cat[:, i : i + 1288] for i in range(6))
 
         def cat_plus_slice(x, *xs):
             return torch.cat(xs, dim=1) + x[:, :1288]
@@ -2348,7 +2358,9 @@ class TestTiling(TestCase):
             (add_slices, (5152,)),
             (pool, (1290,)),
             (padded_pool, (1290,)),
-            (pool_of_cat, (700, 590)),
+            (same_size_pool, (1288, 1288)),
+            (same_size_pool_of_cat, (700, 588)),
+            (shifted_slices_of_cat, (700, 593)),
             (cat_plus_slice, (2048, *cat_widths)),
             (scaled_padded_cat, (500, 500, 1, 1, 1, 1, 1)),
         ):

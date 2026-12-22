@@ -254,8 +254,8 @@ def find_row_split_vars(
         - a pointwise kernel with all memory coalesced
         - cols R is static, not a power of two, and 512 <= R <= TRITON_MAX_BLOCK["X"]
         - no load is contiguous across rows: 1D reads it at a flat x
-        - under 2 elements read per output element: `cat(xs) + y` moves more memory per
-          element, and 2D was faster or slower depending on T
+        - at most 1 element read per output element, as in a cat: `cat(xs) + y` moves more
+          memory per element, and 2D was faster or slower depending on T
         - masked loads * R >= 3.5 * XBLOCK, where XBLOCK is R rounded up to a power of
           two. Each masked load costs 1D index math, and 2D leaves the lanes past R idle:
               6 loads, R = 1288: 6 * 1288 / 2048 = 3.8   2D is faster
@@ -266,8 +266,8 @@ def find_row_split_vars(
     The caller must first check that the kernel computes a cat: by size alone, the
     overlapping loads of a pool look the same as a cat's.
 
-    A load counts as masked if its buffer is smaller than the range it covers, so a cat of
-    narrow slices of wide tensors stays 1D.
+    Buffers count as read in full, so a cat of slices that leave out part of a tensor
+    stays 1D.
     """
     norm_read_writes = analysis.norm_read_writes
     index_vars = list(norm_read_writes.index_vars)
@@ -319,17 +319,20 @@ def find_row_split_vars(
             num_loads[buf_name] += 1
             range_numel[buf_name] += get_score(memory_expr, var_ranges, buf_names)
 
+    numel = get_hint(sympy_product(var_ranges.values()))
     num_masked_loads = 0
     num_elements_read = 0
     for buf_name, buf_range_numel in range_numel.items():
         buf_numel = get_hint(sympy_product(V.graph.get_buffer(buf_name).get_size()))
-        num_elements_read += min(buf_numel, buf_range_numel)
+        # Every row reads the same few elements of a [R] vector: too little to count
+        if buf_range_numel >= numel:
+            num_elements_read += min(buf_numel, buf_range_numel)
+
         # In a cat, loads that cover more than their buffer holds are masked
         if buf_numel < buf_range_numel:
             num_masked_loads += num_loads[buf_name]
 
-    numel = get_hint(sympy_product(var_ranges.values()))
-    if num_elements_read >= 2 * numel:
+    if num_elements_read > numel:
         return None
 
     # A load of one value per row is a one-column cat input if it completes the rows of
